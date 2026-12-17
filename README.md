@@ -111,7 +111,7 @@ graph LR
 
 ## Requirements
 
-- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.2.3-0 <0.2.4-0` (desktop and web profiles).
+- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.2.3-0 <0.2.4-0` (desktop and web profiles).
 - **Node.js**: `>=22.0.0`.
 - **Ollama Cloud Account**: one or more active API keys from Ollama Cloud or a compatible proxy endpoint.
 
@@ -120,9 +120,9 @@ graph LR
 Install the published package from the registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.41
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.44
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.41
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.44
 ```
 
 Restart dsh (or DSH Desktop), then pick **Ollama Cloud** in the model picker.
@@ -242,7 +242,7 @@ Open **Settings → Ollama Cloud**:
 - **Service status** — reachability probe with latency and the last check time.
 - **Model → account rules** — glob rules.
 - **Routing** — sticky session per conversation.
-- **Models** — search, refresh the live catalog, hide models, override the wire transport per model, see price, context and capabilities.
+- **Models** — search, refresh the live catalog, hide models, override the wire transport per model (or leave it inherited), see price, context and capabilities.
 - **Manual catalog entries** — add models the catalog does not list.
 - **Generation defaults** — sampling and output limits.
 - **Connection** — native and OpenAI bases, usage and balance endpoints, transport, timeouts, output cap and context override.
@@ -250,7 +250,7 @@ Open **Settings → Ollama Cloud**:
 - **Sidebar** — show or hide the quota card, and an optional plan label (for example `PRO`) shown next to the provider name.
 - **Plugin update** — current/latest version and **Update now**.
 
-The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
+The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/cooldowns/reset`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
 
 ## Command
 
@@ -297,6 +297,7 @@ The Ollama Cloud settings page in DSH Desktop (dark theme): configured credentia
 ## Security
 
 - Write routes require a loopback socket, a same-origin `Origin`/`Referer` and the host authentication check; a DNS name is never treated as loopback.
+- The update route accepts the Desktop renderer only when its `dsh-auth-*` cookie passes host verification against the local host, matching the other write routes.
 - API keys are resolved through the DSH credential service; the browser only learns whether a key is configured, never its value.
 - Custom endpoint URLs must be absolute `http(s)` without embedded credentials or fragments; link-local and metadata addresses are refused.
 - `/status` is cached for 10 seconds, while refresh, test and endpoint-discovery routes are single-flight and rate-limited.

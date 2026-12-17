@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { isNewerVersion, isTrustedReadRequest, isTrustedUpdateRequest } from '../src/plugin-updater.ts'
+import { isNewerVersion, isTrustedReadRequest, isTrustedReadRequestVerified, isTrustedUpdateRequest, isTrustedUpdateRequestVerified } from '../src/plugin-updater.ts'
 
 test('compares release and prerelease versions', () => {
   assert.equal(isNewerVersion('0.5.0', '0.5.1'), true)
@@ -60,4 +60,31 @@ test('update status accepts only a local host and rejects rebinding (#137)', () 
   assert.equal(isTrustedReadRequest({
     headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
   }), true)
+})
+
+test('desktop shell requests require host verification', async () => {
+  const desktop = {
+    method: 'POST',
+    headers: {
+      'x-dsh-plugin-update': '1',
+      'user-agent': 'Mozilla/5.0 @deepseek-ai/dsh-desktop/0.2.3 Electron/1.0',
+      cookie: 'dsh-auth-abc=1',
+    },
+    socket: { remoteAddress: '127.0.0.1', localPort: 3080 },
+  }
+  let calls = 0
+  assert.equal(await isTrustedUpdateRequestVerified(desktop, async () => { calls += 1; return true }), true)
+  assert.equal(calls, 1)
+  assert.equal(await isTrustedUpdateRequestVerified(desktop, async () => false), false)
+  assert.equal(await isTrustedUpdateRequestVerified(desktop, undefined), false)
+  assert.equal(await isTrustedUpdateRequestVerified({
+    headers: { ...desktop.headers, 'x-dsh-plugin-update': '0' },
+    socket: desktop.socket,
+  }, async () => true), false)
+  const read = {
+    headers: { 'user-agent': desktop.headers['user-agent'], cookie: desktop.headers.cookie },
+    socket: desktop.socket,
+  }
+  assert.equal(await isTrustedReadRequestVerified(read, async () => true), true)
+  assert.equal(await isTrustedReadRequestVerified(read, async () => false), false)
 })

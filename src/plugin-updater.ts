@@ -29,7 +29,11 @@ import { authorityHostname, isLocalHostname, isLoopbackAddress, isLoopbackHostna
 type Request = {
   method?: string | undefined
   headers?: Record<string, string | string[] | undefined> | undefined
-  socket?: { remoteAddress?: string | undefined } | undefined
+  socket?: {
+    remoteAddress?: string | undefined
+    localPort?: number | undefined
+    encrypted?: boolean | undefined
+  } | undefined
 }
 
 type Response = {
@@ -52,6 +56,7 @@ export type PluginUpdaterOptions = {
   readonly packageName: string
   readonly manifestUrl: URL
   readonly registry?: string
+  readonly verifyHost?: (request: Request) => Promise<boolean>
 }
 
 type Runtime = {
@@ -97,6 +102,35 @@ export function isTrustedUpdateRequest(request: Request): boolean {
   } catch {
     return false
   }
+}
+
+function desktopShellRequest(request: Request): boolean {
+  const agent = header(request, 'user-agent') ?? ''
+  const cookie = header(request, 'cookie') ?? ''
+  return agent.includes('@deepseek-ai/dsh-desktop/') && cookie.includes('dsh-auth-')
+}
+
+export async function isTrustedUpdateRequestVerified(
+  request: Request,
+  verifyHost?: (request: Request) => Promise<boolean>,
+): Promise<boolean> {
+  if (isTrustedUpdateRequest(request)) return true
+  if (verifyHost === undefined || !desktopShellRequest(request)) return false
+  if (header(request, UPDATE_HEADER) !== '1') return false
+  const site = header(request, 'sec-fetch-site')
+  if (site !== undefined && site !== 'same-origin') return false
+  if (!isLoopbackAddress(request.socket?.remoteAddress)) return false
+  return verifyHost(request)
+}
+
+export async function isTrustedReadRequestVerified(
+  request: Request,
+  verifyHost?: (request: Request) => Promise<boolean>,
+): Promise<boolean> {
+  if (isTrustedReadRequest(request)) return true
+  if (verifyHost === undefined || !desktopShellRequest(request)) return false
+  if (!isLoopbackAddress(request.socket?.remoteAddress)) return false
+  return verifyHost(request)
 }
 
 /**
@@ -338,7 +372,7 @@ export function registerPluginUpdater(ctx: Context, options: PluginUpdaterOption
       try {
         const target = runtime()
         if (request.method === 'GET' || request.method === 'HEAD') {
-          if (!isTrustedReadRequest(request)) {
+          if (!(await isTrustedReadRequestVerified(request, options.verifyHost))) {
             json(response, 403, { error: 'Rejected non-local update status request.' })
             return
           }
@@ -355,7 +389,7 @@ export function registerPluginUpdater(ctx: Context, options: PluginUpdaterOption
           response.end()
           return
         }
-        if (!isTrustedUpdateRequest(request)) {
+        if (!(await isTrustedUpdateRequestVerified(request, options.verifyHost))) {
           json(response, 403, { error: 'Rejected non-local or cross-origin update request.' })
           return
         }

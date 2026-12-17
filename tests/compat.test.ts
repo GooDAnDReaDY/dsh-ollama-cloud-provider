@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
+import { DEFAULT_USER_AGENT } from '../src/config.ts'
+
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
   version: string
   engines: { dsh: string }
@@ -51,4 +53,21 @@ test('every tested release is inside the declared range and all dev packages agr
   )
   assert.deepEqual([...versions], ['0.2.3-alpha.2'])
   assert.ok(releases.includes('0.2.3-alpha.2'))
+})
+
+test('default user agent follows package version', () => {
+  assert.equal(DEFAULT_USER_AGENT, `dsh-ollama-cloud-provider/${pkg.version}`)
+})
+
+test('README trio and lockfile publish the declared host range', () => {
+  for (const file of ['README.md', 'README.ru.md', 'README.zh.md']) {
+    const text = readFileSync(new URL('../' + file, import.meta.url), 'utf8')
+    assert.ok(text.includes(range), `${file} must mention ${range}`)
+  }
+  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8')) as {
+    packages?: Record<string, { engines?: Record<string, string>; peerDependencies?: Record<string, string> }>
+  }
+  const root = lock.packages?.['']
+  assert.equal(root?.engines?.dsh, range)
+  assert.equal(root?.peerDependencies?.['@deepseek-ai/dsh-llm'], range)
 })

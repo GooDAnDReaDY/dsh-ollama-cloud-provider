@@ -9,6 +9,7 @@ import { PLUGIN_AND_LEGACY_PROVIDERS } from './provider-ids.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const CACHE_TTL_MS = 60_000
+const CACHE_MAX_ENTRIES = 16
 const MAX_FILES = 5_000
 
 export interface SessionTokens {
@@ -416,6 +417,25 @@ export function aggregateSessions(
 
 const cache = new Map<string, { at: number; report: AnalyticsReport }>()
 
+function pruneCache(now: number): void {
+  for (const [key, entry] of cache) {
+    if (now - entry.at >= CACHE_TTL_MS) cache.delete(key)
+  }
+  if (cache.size <= CACHE_MAX_ENTRIES) return
+  const overflow = [...cache.entries()]
+    .sort((left, right) => left[1].at - right[1].at)
+    .slice(0, cache.size - CACHE_MAX_ENTRIES)
+  for (const [key] of overflow) cache.delete(key)
+}
+
+export function clearAnalyticsCache(): void {
+  cache.clear()
+}
+
+export function analyticsCacheSize(): number {
+  return cache.size
+}
+
 function projectionDirectory(): string {
   const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
   return join(home, 'storages', 'session_projcache', 'sessions')
@@ -428,8 +448,10 @@ export async function readModelAnalytics(
 ): Promise<AnalyticsReport> {
   const clamped = Math.max(1, Math.min(365, Math.trunc(days)))
   const cacheKey = `${clamped}:${JSON.stringify(priceOverrides)}`
+  const now = Date.now()
+  pruneCache(now)
   const cached = cache.get(cacheKey)
-  if (cached !== undefined && Date.now() - cached.at < CACHE_TTL_MS) return cached.report
+  if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return cached.report
 
   const dir = projectionDirectory()
   const sessions: SessionMetadata[] = []
@@ -485,6 +507,8 @@ export async function readModelAnalytics(
     truncated,
     totalFiles,
   }
-  cache.set(cacheKey, { at: Date.now(), report })
+  const storedAt = Date.now()
+  cache.set(cacheKey, { at: storedAt, report })
+  pruneCache(storedAt)
   return report
 }

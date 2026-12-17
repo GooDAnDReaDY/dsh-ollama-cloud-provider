@@ -71,7 +71,12 @@ export function PluginUpdateCardView(props: {
               ? <span className="ocl-badge ocl-badge-warn">{t('updateAvailable')}</span>
               : <span className="ocl-badge ocl-badge-ok">{t('upToDate')}</span>}
       </h3>
-      {status === null ? <p className="ocl-hint">{error ?? t('checking')}</p> : (
+      {status === null ? (
+        <>
+          <p className="ocl-hint">{error ?? t('checking')}</p>
+          {error === null ? null : <button type="button" className="ocl-button" onClick={onRetry}>{t('retry')}</button>}
+        </>
+      ) : (
         <>
           <div className="ocl-row">
             <span className="ocl-badge">{t('currentVersion')}: {status.currentVersion}</span>
@@ -98,7 +103,7 @@ export function PluginUpdateCardView(props: {
         </>
       )}
       {notice === null ? null : <div className="ocl-notice">{notice}</div>}
-      {error === null ? null : <div className="ocl-error">{error}</div>}
+      {error === null || status === null ? null : <div className="ocl-error">{error}</div>}
     </section>
   )
 }

@@ -37,7 +37,10 @@ export function decodeSearchResponse(body: unknown): WebSearchResult {
       ...(typeof record.content === 'string' && record.content !== '' ? { snippet: record.content } : {}),
     })
   }
-  return { sources, truncated: false }
+  return {
+    sources: sources.slice(0, MAX_SEARCH_RESULTS),
+    truncated: sources.length > MAX_SEARCH_RESULTS,
+  }
 }
 
 export function decodeFetchResponse(body: unknown): { content: string; truncated: boolean } {
@@ -162,9 +165,7 @@ export class OllamaWebSearchProvider extends OllamaWebEndpoint implements WebSea
       '/api/web_search',
       {
         query: request.query,
-        ...(request.maxResults === undefined
-          ? {}
-          : { max_results: Math.min(request.maxResults, MAX_SEARCH_RESULTS) }),
+        max_results: Math.min(request.maxResults ?? MAX_SEARCH_RESULTS, MAX_SEARCH_RESULTS),
       },
       signal,
     )

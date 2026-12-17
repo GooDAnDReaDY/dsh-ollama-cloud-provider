@@ -12,7 +12,6 @@ docs/            export-ignore
 .worktrees/      export-ignore
 .gitea/**        export-ignore
 .gitea/          export-ignore
-scripts/**       export-ignore
-scripts/         export-ignore
+scripts/publish-github-mirror.sh export-ignore
 dist/**          export-ignore
 dist/            export-ignore

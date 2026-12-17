@@ -65,6 +65,7 @@ test('quota bars expose credits and legacy windows', () => {
   assert.equal(credits[0]?.usedPercent, 75)
   assert.equal(credits[0]?.remainingPercent, 25)
   assert.equal(credits[0]?.labelKey, 'quotaIncludedCredits')
+  assert.equal(credits[0]?.label, 'Included credits')
   assert.equal(credits[0]?.detailValues?.allowance, 100)
 
   const legacy = quotaBars({
@@ -79,6 +80,7 @@ test('quota bars expose credits and legacy windows', () => {
   })
   assert.equal(legacy.length, 2)
   assert.deepEqual(legacy.map((entry) => entry.labelKey), ['quotaFiveHour', 'quotaWeekly'])
+  assert.deepEqual(legacy.map((entry) => entry.label), ['5-hour window', 'Weekly window'])
   assert.equal(worstUsedPercent({
     kind: 'legacy',
     legacy: { fiveHour: { percentUsed: 60 }, weekly: { percentUsed: 10 } },
@@ -101,6 +103,7 @@ test('window rows expose only present spend windows', () => {
   })
   assert.deepEqual(rows.map((row) => row.key), ['24h', '7d'])
   assert.deepEqual(rows.map((row) => row.labelKey), ['last24h', 'last7d'])
+  assert.deepEqual(rows.map((row) => row.label), ['Last 24 hours', 'Last 7 days'])
 })
 
 test('usage reader caches balance and usage per key', async () => {

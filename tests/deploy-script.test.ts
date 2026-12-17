@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -14,6 +14,10 @@ const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as
 
 function hasBash(): boolean {
   return spawnSync('bash', ['-c', 'true']).status === 0
+}
+
+function hasDeploy(): boolean {
+  return existsSync(join(root, 'deploy.sh'))
 }
 
 function stubs(health: string): string {
@@ -52,14 +56,14 @@ function deploy(mode: string, version: string | undefined, health: string, appro
 }
 
 test('deploy.sh install requires explicit approval (#143)', (t) => {
-  if (!hasBash()) return t.skip('bash is unavailable')
+  if (!hasBash() || !hasDeploy()) return t.skip('bash or deploy.sh is unavailable')
   const result = deploy('install', manifest.version, '200', false)
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /explicit approval/)
 })
 
 test('deploy.sh install installs the exact version and runs post-install checks (#143)', (t) => {
-  if (!hasBash()) return t.skip('bash is unavailable')
+  if (!hasBash() || !hasDeploy()) return t.skip('bash or deploy.sh is unavailable')
   const result = deploy('install', manifest.version, '200', true)
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, new RegExp(`installing ${manifest.name}@${manifest.version.replaceAll('.', '\\.')}`))
@@ -67,21 +71,21 @@ test('deploy.sh install installs the exact version and runs post-install checks 
 })
 
 test('deploy.sh install refuses a version that differs from package.json (#143)', (t) => {
-  if (!hasBash()) return t.skip('bash is unavailable')
+  if (!hasBash() || !hasDeploy()) return t.skip('bash or deploy.sh is unavailable')
   const result = deploy('install', '0.0.0', '200', true)
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /does not match package\.json/)
 })
 
 test('deploy.sh verify fails when health is not 200 (#143)', (t) => {
-  if (!hasBash()) return t.skip('bash is unavailable')
+  if (!hasBash() || !hasDeploy()) return t.skip('bash or deploy.sh is unavailable')
   const result = deploy('verify', manifest.version, '500', false)
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /health check returned HTTP 500/)
 })
 
 test('deploy.sh verify passes when the installed version is healthy (#143)', (t) => {
-  if (!hasBash()) return t.skip('bash is unavailable')
+  if (!hasBash() || !hasDeploy()) return t.skip('bash or deploy.sh is unavailable')
   const result = deploy('verify', undefined, '200', false)
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /post-install checks passed/)

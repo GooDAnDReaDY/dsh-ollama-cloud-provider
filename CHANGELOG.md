@@ -1,4 +1,20 @@
 # Changelog
+## 0.1.44 — 2026-12-17
+
+- UI/Localization: quota bars and spend windows carry English labels for CLI output while the settings page renders localized `labelKey` values; the quota spend table no longer shows blank labels (#175).
+- Settings: account key buffers use stable per-row ids, so removing another account no longer shifts a typed key; per-model transport offers explicit inherit and model override reset clears transport overrides; quota and Discover details keep the user-collapsed state across re-renders (#175).
+- Updater: one-click update accepts the DSH Desktop renderer only after host cookie verification, matching the other write routes (#175).
+- Security: endpoint validation rejects IPv4-mapped IPv6 link-local/metadata addresses, well-known metadata hostnames and additional metadata IPs; in-band quota/rate-limit stream errors use the proper cooldown reason and duration (#175).
+- Web: search responses are capped at MAX_SEARCH_RESULTS (10) and requests always send bounded `max_results` (#175).
+- Packaging: `pack-check.mjs` asserts required files (lib entry types/client, README trio, CHANGELOG, cordis patch, media) and rejects forbidden paths (docs, scripts, tests, sources, maps, archives) in addition to the 256 KiB limit (#175).
+- Diagnostics: provider card shows a failed badge instead of loading on fetch failure; update card offers Retry when the initial status request fails; analytics cache is bounded to 16 entries (#175).
+- Catalog: removed unused generated `transport` metadata; default `User-Agent` version is derived from `package.json` (`PLUGIN_VERSION`) (#175).
+- Tests/Docs: direct `OllamaCloudSettingsPage` component tests and pack-check integration tests added; README trio, DESIGN route/publication sections, index, AGENTS, DEPLOYMENT and CI branch filter updated; dead CSS, slot declaration and locale key removed (#175).
+
+- Docs/Lockfile: README trio, package-lock and compat tests now carry the declared DSH 0.3 host range (#177).
+
+224 tests.
+
 ## 0.1.43 (2026-12-12)
 
 - Fix:  теперь покрывает предрелизы 0.3 явно (`>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0`). Прежний диапазон не включал `0.3.0-rc.1` по правилам semver для prerelease, из-за чего загрузчик dsh 0.3.0-rc.1 отсекал бандл.

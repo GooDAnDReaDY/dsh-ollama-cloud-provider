@@ -122,3 +122,24 @@ test('context command applies presets per session and follows config', async () 
   const invalid = await handler.handler({ rawInput: 'nonsense', agent: { id: 'session-a' } })
   assert.equal(invalid.kind, 'error')
 })
+
+test('usage command renders human-readable quota and window labels', async () => {
+  const source = deps()
+  const report = {
+    kind: 'credits',
+    credits: { includedRemaining: 25, includedAllowance: 100, purchased: 0 },
+    windows: { d7: { requests: 2, usd: 0.2, inputTokens: 20, cachedInputTokens: 0, outputTokens: 10 } },
+    byModel: [],
+    range: '7d',
+  }
+  const usage = Object.assign(async () => ({ report, checkedAt: 1 }), {
+    read: async () => ({ report, checkedAt: 1 }),
+    usage: async () => ({ report, checkedAt: 1 }),
+    clear: () => {},
+  })
+  ;(source as unknown as { usage: typeof usage }).usage = usage
+  const result = await command('ollama', source).handler({ rawInput: 'usage' })
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /Included credits:/)
+  assert.match(result.text, /Last 7 days:/)
+})

@@ -93,7 +93,7 @@ graph LR
 
 ## Requirements / Требования
 
-- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.2.3-0 <0.2.4-0` (профили desktop и web).
+- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.2.3-0 <0.2.4-0` (профили desktop и web).
 - **Node.js**: `>=22.0.0`.
 - **Аккаунт Ollama Cloud**: один или несколько действующих API-ключей Ollama Cloud или совместимого прокси.
 
@@ -102,9 +102,9 @@ graph LR
 Установите опубликованный пакет из registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.41
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.44
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.41
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.44
 ```
 
 После установки перезапустите dsh (или DSH Desktop) и выберите **Ollama Cloud** в списке моделей.
@@ -233,7 +233,7 @@ modelAccountRules:
 - **Service status**: доступность, задержка и время последней проверки.
 - **Model rules**: настройка правил ротации по моделям.
 - **Routing**: sticky-сессия для диалога.
-- **Models**: поиск, принудительное обновление каталога моделей, allowlist, переопределение транспорта.
+- **Models**: поиск, принудительное обновление каталога моделей, allowlist, переопределение транспорта (или наследование значения по умолчанию).
 - **Manual catalog entries**: добавление моделей, которых нет в каталоге.
 - **Generation defaults**: параметры сэмплинга и лимиты вывода.
 - **Connection**: базовые адреса, таймауты, лимиты токенов, переопределение контекста.
@@ -269,6 +269,7 @@ modelAccountRules:
 ## Безопасность
 
 - Write-маршруты требуют loopback-сокет, same-origin `Origin`/`Referer` и проверку подлинности хоста; DNS-имя никогда не считается loopback.
+- Маршрут обновления принимает Desktop-рендерер только после проверки его cookie `dsh-auth-*` через локальный хост, как и остальные write-маршруты.
 - Ключи читаются через сервис учётных данных DSH; браузер узнаёт только факт наличия ключа, но не его значение.
 - Собственные адреса эндпоинтов должны быть абсолютными `http(s)` без встроенных учётных данных и фрагментов; link-local и metadata-адреса отклоняются.
 - `/status` кэшируется на 10 секунд, а маршруты обновления, теста и поиска эндпоинтов ограничены по частоте и выполняются в единственном экземпляре.

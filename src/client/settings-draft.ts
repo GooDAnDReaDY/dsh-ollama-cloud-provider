@@ -60,7 +60,7 @@ export interface Draft {
   showSidebarQuota: boolean
   planLabel: string
   activeAccount: string
-  accounts: Array<{ label: string; apiKeyEnv: string }>
+  accounts: Array<{ uid: string; label: string; apiKeyEnv: string }>
   modelAccountRules: Array<{ pattern: string; account: string }>
   stickySession: boolean
   visibleModels: string[]
@@ -78,6 +78,17 @@ export interface Draft {
 export interface DraftPatch {
   patch: Record<string, unknown>
   errors: Record<string, string>
+}
+
+let accountRowSeq = 0
+
+function nextAccountUid(): string {
+  accountRowSeq += 1
+  return `account-${Date.now().toString(36)}-${accountRowSeq}`
+}
+
+export function newAccountDraft(label: string, apiKeyEnv: string): { uid: string; label: string; apiKeyEnv: string } {
+  return { uid: nextAccountUid(), label, apiKeyEnv }
 }
 
 function textOf(value: number | null | undefined): string {
@@ -117,7 +128,7 @@ export function draftOf(state: HostState): Draft {
     showSidebarQuota: state.config.showSidebarQuota,
     planLabel: state.config.planLabel,
     activeAccount: state.config.activeAccount,
-    accounts: state.config.accounts.map((account) => ({ ...account })),
+    accounts: state.config.accounts.map((account) => ({ uid: nextAccountUid(), ...account })),
     modelAccountRules: state.config.modelAccountRules.map((rule) => ({ ...rule })),
     stickySession: state.config.stickySession,
     visibleModels: state.config.showAllModels ? allIds : [...state.config.visibleModels],

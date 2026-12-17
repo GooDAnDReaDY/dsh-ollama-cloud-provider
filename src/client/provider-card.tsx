@@ -19,7 +19,9 @@ export function OllamaProviderCardView(props: {
         <strong>Ollama Cloud</strong>
         <span className="ocl-badge">ollama-cloud</span>
         {state === null
-          ? <span className="ocl-badge ocl-badge-warn">{t('loading')}</span>
+          ? error !== undefined && error !== null
+            ? <span className="ocl-badge ocl-badge-bad">{t('failed')}</span>
+            : <span className="ocl-badge ocl-badge-warn">{t('loading')}</span>
           : state.key.configured
             ? <span className="ocl-badge ocl-badge-ok">{t('keyConfigured')}</span>
             : <span className="ocl-badge ocl-badge-warn">{t('noKey')}</span>}

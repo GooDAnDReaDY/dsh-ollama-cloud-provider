@@ -387,7 +387,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
         // With one account, a transport/timeout/server failure must reach the
         // harness retry policy instead of cooling the only usable key.
         if (!responseFailure && (canRotate || credentialOrQuota)) {
-          this.markCooldown(entry.key, 0)
+          this.markCooldown(entry.key, 0, undefined, classified.code)
         }
         if (!canRotate) throw classified
       } finally {
@@ -727,12 +727,12 @@ export class OllamaCloudAdapter extends LlmAdapter {
       const seconds = Number(headers?.get('retry-after') ?? Number.NaN)
       delayMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 10 * 60 * 1000
       reason = 'quota'
-    } else if (status === 401 || status === 403) {
+    } else if (code === 'INVALID_CREDENTIAL' || status === 401 || status === 403) {
       // 5 minutes (not 24h) so transient proxy, credential refresh, or local Ollama errors
       // do not permanently disable the provider for an entire day.
       delayMs = 5 * 60 * 1000
       reason = 'invalid-credential'
-    } else if (status === 429) {
+    } else if (code === 'RATE_LIMIT' || status === 429) {
       const seconds = Number(headers?.get('retry-after') ?? Number.NaN)
       delayMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 60_000
       reason = 'rate-limit'

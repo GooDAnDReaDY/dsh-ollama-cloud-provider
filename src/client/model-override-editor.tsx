@@ -41,15 +41,18 @@ export function ModelOverrideEditor(props: {
     const nextPrice = { ...draft.priceOverrides }
     const nextVisibility = { ...draft.modelVisibility }
     const nextOverrides = { ...draft.modelOverrides }
+    const nextTransports = { ...draft.modelTransports }
     delete nextContext[model.id]
     delete nextPrice[model.id]
     delete nextVisibility[model.id]
     delete nextOverrides[model.id]
+    delete nextTransports[model.id]
     update({
       contextWindowOverrides: nextContext,
       priceOverrides: nextPrice,
       modelVisibility: nextVisibility,
       modelOverrides: nextOverrides,
+      modelTransports: nextTransports,
     })
   }
 

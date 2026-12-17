@@ -496,3 +496,20 @@ test('persists cooldown state with restrictive permissions (#152)', async () => 
   const info = await stat(p.cooldownPath)
   assert.equal(info.mode & 0o777, 0o600)
 })
+
+test('an in-band quota error cools the key with the quota reason', async () => {
+  const p = paths()
+  const fetchImpl = (async () => ndjson(['{"error":"usage limit reached"}'])) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k' }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    ...p,
+  })
+  await assert.rejects(async () => {
+    for await (const _chunk of adapter.stream(options)) {}
+  }, (error: unknown) => error instanceof Error && (error as { code?: string }).code === 'QUOTA')
+  const health = adapter.accountHealth('k')
+  assert.equal(health?.reason, 'quota')
+  assert.ok((health?.coolingUntil ?? 0) - Date.now() > 9 * 60 * 1000)
+})

@@ -147,3 +147,29 @@ test('web fetch provider rejects non-HTTP URLs and unparseable URLs (#115)', asy
     },
   )
 })
+
+test('search decoder caps returned sources at MAX_SEARCH_RESULTS', () => {
+  const results = Array.from({ length: MAX_SEARCH_RESULTS + 3 }, (_, index) => ({
+    url: `https://e${index}.example`, title: `T${index}`,
+  }))
+  const decoded = decodeSearchResponse({ results })
+  assert.equal(decoded.sources.length, MAX_SEARCH_RESULTS)
+  assert.equal(decoded.truncated, true)
+  const exact = decodeSearchResponse({ results: results.slice(0, MAX_SEARCH_RESULTS) })
+  assert.equal(exact.sources.length, MAX_SEARCH_RESULTS)
+  assert.equal(exact.truncated, false)
+})
+
+test('search request always sends max_results bounded to MAX_SEARCH_RESULTS', async () => {
+  let body: unknown
+  const provider = new OllamaWebSearchProvider({
+    baseURL: () => 'https://ollama.com',
+    resolveApiKey: async () => 'k',
+    fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body))
+      return new Response(JSON.stringify({ results: [] }), { status: 200 })
+    },
+  })
+  await provider.search({ query: 'q' })
+  assert.deepEqual(body, { query: 'q', max_results: MAX_SEARCH_RESULTS })
+})

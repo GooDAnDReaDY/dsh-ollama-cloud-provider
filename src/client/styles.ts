@@ -1,7 +1,7 @@
 export const CSS_ID = 'dsh-ollama-cloud-provider'
 
 export const CSS = `
-:where(.ocl-page, .ocl-panel, .ocl-card, .ocl-foot, .ocl-railButton) {
+:where(.ocl-page, .ocl-panel, .ocl-card, .ocl-foot) {
   --ocl-border: var(--dsw-alias-border-l3);
   --ocl-border-strong: var(--dsw-alias-border-l3);
   --ocl-border-soft: var(--dsw-alias-border-l3);
@@ -103,7 +103,7 @@ details.ocl-card > *:not(.ocl-card-title):last-child { margin-bottom: 14px; }
 .ocl-accountUsage { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .ocl-notice { font-size: 12px; padding: 7px 10px; border-radius: 7px; background: var(--ocl-accent-soft); border: 1px solid var(--ocl-accent-border); }
 .ocl-error { font-size: 12px; padding: 7px 10px; border-radius: 7px; background: var(--ocl-danger-soft); border: 1px solid var(--ocl-danger-border); color: var(--ocl-danger); }
-[class*="_footerActions"]:has(.ocl-foot), [class*="_footerActions"]:has(.ocl-railButton) { flex-direction: column; }
+[class*="_footerActions"]:has(.ocl-foot) { flex-direction: column; }
 .ocl-foot { box-sizing: border-box; flex: 1 1 auto; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; margin: 0 0 4px; padding: 8px; border: 0.5px solid transparent; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--ocl-text-secondary); font: inherit; text-align: left; cursor: pointer; }
 .ocl-foot:hover { color: var(--ocl-text); background: var(--ocl-fill-hover); border-color: var(--ocl-border); }
 .ocl-foot:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--ocl-focus); outline-offset: -2px; }
@@ -121,9 +121,6 @@ details.ocl-card > *:not(.ocl-card-title):last-child { margin-bottom: 14px; }
 .ocl-footFillWarn { background: var(--ocl-warning); }
 .ocl-footFillBad { background: var(--ocl-danger); }
 .ocl-footMessage { color: var(--ocl-text-tertiary); font-size: 11px; line-height: 16px; }
-.ocl-railButton { box-sizing: border-box; flex: none; display: inline-flex; justify-content: center; align-items: center; width: 36px; height: 36px; margin: 0 0 4px; padding: 0; border: 0.5px solid transparent; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--ocl-text-secondary); cursor: pointer; }
-.ocl-railButton:hover { color: var(--ocl-text); background: var(--ocl-fill-hover); }
-.ocl-railButton:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--ocl-focus); outline-offset: -2px; }
 .ocl-ring { flex: none; display: inline-flex; }
 .ocl-statusRow { align-items: center; gap: 8px; flex-wrap: wrap; }
 .ocl-statusDot { width: 8px; height: 8px; border-radius: 999px; background: var(--ocl-text-secondary); flex: none; }
@@ -131,8 +128,6 @@ details.ocl-card > *:not(.ocl-card-title):last-child { margin-bottom: 14px; }
 .ocl-statusDotBad { background: var(--ocl-danger); }
 .ocl-panel { display: flex; flex-direction: column; gap: 14px; padding: 18px; max-width: 760px; margin: 0 auto; height: 100%; max-height: calc(100vh - 56px); min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .ocl-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.ocl-limits { margin-top: 8px; }
-.ocl-limits summary { cursor: pointer; font-size: 12px; font-weight: 600; padding: 4px 0; }
 .ocl-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .ocl-table th, .ocl-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--ocl-border-soft); vertical-align: top; }
 .ocl-table th { font-weight: 600; opacity: 0.8; }

@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+
 import z from '@deepseek-ai/schemastery'
 
 import { endpointOr } from './endpoints.ts'
@@ -8,7 +10,9 @@ export const DEFAULT_API_BASE = 'https://ollama.com'
 export const DEFAULT_OPENAI_BASE = 'https://ollama.com/v1'
 export const DEFAULT_USAGE_URL = 'https://ollama.com/api/usage'
 export const DEFAULT_BALANCE_URL = 'https://ollama.com/api/balance'
-export const DEFAULT_USER_AGENT = 'dsh-ollama-cloud-provider/0.1.42'
+const packageJson = createRequire(import.meta.url)('../package.json') as { version?: unknown }
+export const PLUGIN_VERSION = typeof packageJson.version === 'string' && packageJson.version !== '' ? packageJson.version : '0.0.0'
+export const DEFAULT_USER_AGENT = `dsh-ollama-cloud-provider/${PLUGIN_VERSION}`
 export const DEFAULT_CONTEXT_WINDOW = 131_072
 export const DEFAULT_MAX_TOKENS = 32_768
 export const DEFAULT_GENERATE_MAX_TOKENS = 131_072

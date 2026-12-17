@@ -29,7 +29,6 @@ function isMeta(value: unknown): value is OllamaCloudModelMeta {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
   return typeof record.id === 'string'
-    && typeof record.transport === 'string'
     && typeof record.contextWindow === 'number'
     && Array.isArray(record.input)
     && Array.isArray(record.reasoning)

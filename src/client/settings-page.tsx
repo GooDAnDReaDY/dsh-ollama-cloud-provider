@@ -20,7 +20,7 @@ import {
   type TestResult,
   type TransportId,
 } from './api.ts'
-import { draftOf, draftPatch, mergeLoadedDraft, safeSame, type Draft } from './settings-draft.ts'
+import { draftOf, draftPatch, mergeLoadedDraft, newAccountDraft, safeSame, type Draft } from './settings-draft.ts'
 import { CONFIG_CHANGED_EVENT } from './events.ts'
 import { creditsDetail, formatDate, formatTime } from './format.ts'
 import { accountMark, Field } from './settings-widgets.tsx'
@@ -83,10 +83,11 @@ export function ModelEntry(props: {
       <button type="button" className="ocl-button" onClick={onEdit}>{t('edit')}</button>
       <select
         className="ocl-select"
-        value={transport === '' ? model.transport : transport}
+        value={transport}
         aria-label={t('transport')}
         onChange={(event) => onTransport(event.target.value as TransportId | '')}
       >
+        <option value="">{t('inherit')} ({model.transport})</option>
         <option value="native">native</option>
         <option value="openai-chat">openai-chat</option>
       </select>
@@ -124,6 +125,8 @@ export function OllamaCloudSettingsPage(props: {
   const [discoverResult, setDiscoverResult] = useState<DiscoveryResult | null>(null)
   const [discovering, setDiscovering] = useState(false)
   const [discoverError, setDiscoverError] = useState<string | null>(null)
+  const [quotaOpenOverride, setQuotaOpenOverride] = useState<boolean | null>(null)
+  const [discoverOpenOverride, setDiscoverOpenOverride] = useState<boolean | null>(null)
 
   const load = useCallback(async (preserveDraft = false) => {
     setLoading(true)
@@ -248,6 +251,8 @@ export function OllamaCloudSettingsPage(props: {
   const bars = quotaBars(report)
   const rows = windowRows(report)
   const worst = worstUsedPercent(report)
+  const quotaOpen = quotaOpenOverride ?? worst >= 80
+  const discoverOpen = discoverOpenOverride ?? discoverError !== null
   const activeAccount = state.accounts.find((account) => account.active)
   const filtered = state.models.filter((model) => search.trim() === ''
     || model.id.toLowerCase().includes(search.trim().toLowerCase()))
@@ -421,7 +426,7 @@ export function OllamaCloudSettingsPage(props: {
         <p className="ocl-hint">{t('serviceStatusHint')}</p>
       </details>
 
-      <details className="ocl-card" open={worst >= 80}>
+      <details className="ocl-card" open={quotaOpen} onToggle={(event) => setQuotaOpenOverride(event.currentTarget.open)}>
         <summary className="ocl-card-title">
           {t('quota')}
           <span className="ocl-badge">{activeAccount?.label ?? t('noActiveAccount')}</span>
@@ -448,7 +453,7 @@ export function OllamaCloudSettingsPage(props: {
               <tbody>
                 {rows.map((row) => (
                   <tr key={row.key}>
-                    <td>{row.label}</td>
+                    <td>{t(row.labelKey)}</td>
                     <td>{row.totals.requests}</td>
                     <td>${row.totals.usd.toFixed(3)}</td>
                     <td>{row.totals.inputTokens + row.totals.outputTokens}</td>
@@ -471,7 +476,7 @@ export function OllamaCloudSettingsPage(props: {
           const known = state.accounts.find((entry) => entry.label === account.label)
           const mark = accountMark(known, t)
           return (
-            <div className="ocl-account-block" key={index}>
+            <div className="ocl-account-block" key={account.uid}>
               <div className="ocl-account">
                 <input
                   className="ocl-input"
@@ -530,21 +535,21 @@ export function OllamaCloudSettingsPage(props: {
                   type="password"
                   placeholder={t('pasteKey')}
                   aria-label={`${t('pasteKey')} (${account.label})`}
-                  value={accountKeys[index] ?? ''}
+                  value={accountKeys[account.uid] ?? ''}
                   onChange={(event) => {
-                    setAccountKeys((current) => ({ ...current, [index]: event.target.value }))
+                    setAccountKeys((current) => ({ ...current, [account.uid]: event.target.value }))
                   }}
                 />
                 <button
                   type="button"
                   className="ocl-button ocl-button-primary"
-                  disabled={(accountKeys[index] ?? '').trim() === ''}
+                  disabled={(accountKeys[account.uid] ?? '').trim() === ''}
                   onClick={() => {
                     const ref = account.apiKeyEnv.trim()
                     if (ref === '') return
-                    void saveKey(ref, (accountKeys[index] ?? '').trim())
+                    void saveKey(ref, (accountKeys[account.uid] ?? '').trim())
                       .then(() => {
-                        setAccountKeys((current) => ({ ...current, [index]: '' }))
+                        setAccountKeys((current) => ({ ...current, [account.uid]: '' }))
                         setNotice(t('saved'))
                         return load(true)
                       })
@@ -564,6 +569,11 @@ export function OllamaCloudSettingsPage(props: {
                   type="button"
                   className="ocl-button ocl-button-danger"
                   onClick={() => {
+                    setAccountKeys((current) => {
+                      const next = { ...current }
+                      delete next[account.uid]
+                      return next
+                    })
                     update({ accounts: draft.accounts.filter((_, position) => position !== index) })
                   }}
                 >
@@ -579,10 +589,10 @@ export function OllamaCloudSettingsPage(props: {
             className="ocl-button"
             onClick={() => {
               update({
-                accounts: [...draft.accounts, {
-                  label: `account-${draft.accounts.length + 2}`,
-                  apiKeyEnv: `OLLAMA_API_KEY_${draft.accounts.length + 2}`,
-                }],
+                accounts: [...draft.accounts, newAccountDraft(
+                  `account-${draft.accounts.length + 2}`,
+                  `OLLAMA_API_KEY_${draft.accounts.length + 2}`,
+                )],
               })
             }}
           >
@@ -852,7 +862,7 @@ export function OllamaCloudSettingsPage(props: {
         </div>
       </details>
 
-      <details className="ocl-card" open={discoverError !== null}>
+      <details className="ocl-card" open={discoverOpen} onToggle={(event) => setDiscoverOpenOverride(event.currentTarget.open)}>
         <summary className="ocl-card-title">{t('discover')}</summary>
         <p className="ocl-hint">{t('discoverHint')}</p>
         <label className="ocl-field">

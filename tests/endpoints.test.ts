@@ -7,6 +7,7 @@ test('accepts absolute http(s) endpoints without embedded secrets (#136)', () =>
   assert.equal(checkEndpoint('apiBase', 'https://ollama.com').ok, true)
   assert.equal(checkEndpoint('apiBase', 'https://proxy.example/v1').value, 'https://proxy.example/v1')
   assert.equal(checkEndpoint('apiBase', 'http://127.0.0.1:11434').ok, true)
+  assert.equal(checkEndpoint('apiBase', 'http://[::ffff:127.0.0.1]:11434').ok, true)
   assert.equal(checkEndpoint('apiBase', '  https://ollama.com  ').value, 'https://ollama.com')
 })
 
@@ -18,6 +19,14 @@ test('rejects endpoints that can exfiltrate the key or reach metadata (#136)', (
     'https://user:pass@example.com',
     'https://example.com/#fragment',
     'http://169.254.169.254/latest/meta-data',
+    'http://[::ffff:169.254.169.254]/',
+    'http://[::ffff:a9fe:a9fe]/',
+    'http://[::ffff:100.100.100.200]/',
+    'http://100.100.100.200/',
+    'http://192.0.0.192/',
+    'http://[fd00:ec2::254]/',
+    'http://metadata.google.internal/',
+    'http://metadata.goog/',
     'http://[fe80::1]/',
     'http://0.0.0.0:8080',
     'not a url',

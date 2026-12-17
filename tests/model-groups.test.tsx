@@ -58,3 +58,20 @@ test('model group header renders accessible aria-expanded and chevron', () => {
   assert.equal(groups.length, 1)
   assert.equal(groups[0]?.label, '128K context')
 })
+
+test('model entry offers an inherit transport option', () => {
+  const html = renderToStaticMarkup(
+    <ModelEntry
+      model={row('m', 131072)}
+      visible
+      transport=""
+      onVisible={() => {}}
+      onTransport={() => {}}
+      t={(key) => key}
+    />,
+  )
+  assert.match(html, /value=""/)
+  assert.match(html, /inherit \(native\)/)
+  assert.match(html, /value="native"/)
+  assert.match(html, /value="openai-chat"/)
+})

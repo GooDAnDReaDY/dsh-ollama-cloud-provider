@@ -48,3 +48,20 @@ test('update card renders the available action without a retry prompt', () => {
   assert.match(html, /updateNow/)
   assert.ok(!html.includes('updateCheckFailed'))
 })
+
+test('update card offers retry when the initial fetch fails', () => {
+  const html = renderToStaticMarkup(
+    <PluginUpdateCardView
+      status={null}
+      error="offline"
+      busy={false}
+      notice={null}
+      t={t}
+      onRetry={() => {}}
+      onUpdate={() => {}}
+    />,
+  )
+  assert.match(html, /offline/)
+  assert.match(html, /retry/)
+  assert.ok(!html.includes('checking'))
+})

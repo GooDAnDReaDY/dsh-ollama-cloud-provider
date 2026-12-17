@@ -6,13 +6,41 @@ export interface EndpointCheck {
   error?: string
 }
 
+const METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.com',
+  'instance-data',
+])
+
+function isBlockedV4(address: string): boolean {
+  return address.startsWith('169.254.')
+    || address === '100.100.100.200'
+    || address === '192.0.0.192'
+}
+
+function mappedV4(host: string): string | undefined {
+  if (!host.startsWith('::ffff:')) return undefined
+  const tail = host.slice(7)
+  if (isIP(tail) === 4) return tail
+  const match = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail)
+  if (match === null) return undefined
+  const high = Number.parseInt(match[1] as string, 16)
+  const low = Number.parseInt(match[2] as string, 16)
+  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`
+}
+
 function isLinkLocalHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
   if (host === '0.0.0.0' || host === '::') return true
   const family = isIP(host)
-  if (family === 4) return host.startsWith('169.254.')
-  if (family === 6) return /^fe[89ab]/.test(host)
-  return false
+  if (family === 4) return isBlockedV4(host)
+  if (family === 6) {
+    const embedded = mappedV4(host)
+    if (embedded !== undefined) return isBlockedV4(embedded)
+    return /^fe[89ab]/.test(host) || host === 'fd00:ec2::254'
+  }
+  return METADATA_HOSTS.has(host)
 }
 
 /**

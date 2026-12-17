@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
-import { aggregateSessions, type SessionMetadata } from '../src/analytics.ts'
+import { aggregateSessions, analyticsCacheSize, clearAnalyticsCache, readModelAnalytics, type SessionMetadata } from '../src/analytics.ts'
 
 const at = Date.UTC(2026, 9, 14, 14, 0, 0)
 
@@ -26,4 +29,22 @@ test('analytics honors per-model price overrides', () => {
     'gpt-oss:120b': { input: 1, output: 1 },
   })
   assert.ok(Math.abs((report.models[0]?.cost ?? 0) - 1) < 1e-9)
+})
+
+test('analytics cache stays bounded across price override variants', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-ollama-analytics-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  clearAnalyticsCache()
+  try {
+    for (let index = 0; index < 40; index += 1) {
+      await readModelAnalytics(30, { 'gpt-oss:120b': { input: index } })
+    }
+    assert.ok(analyticsCacheSize() <= 16)
+  } finally {
+    clearAnalyticsCache()
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true }).catch((err: unknown) => { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err })
+  }
 })

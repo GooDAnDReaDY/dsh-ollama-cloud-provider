@@ -92,7 +92,7 @@ graph LR
 
 ## Requirements / 系统要求
 
-- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.2.3-0 <0.2.4-0`（桌面版与 Web 配置文件）。
+- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.2.3-0 <0.2.4-0`（桌面版与 Web 配置文件）。
 - **Node.js**: `>=22.0.0`。
 - **Ollama Cloud 账户**: 一个或多个有效的 Ollama Cloud API Key 或兼容的代理端点。
 
@@ -101,9 +101,9 @@ graph LR
 从 registry 安装已发布版本：
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.41
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.44
 # DSH 桌面端：
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.41
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.44
 ```
 
 安装完成后重启 dsh 或 DSH 桌面端，在模型列表中选择 **Ollama Cloud** 即可。
@@ -225,7 +225,7 @@ DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
 - **服务状态** — 可用性、延迟与最近检查时间。
 - **模型→账号规则** — glob 规则。
 - **路由** — 会话粘性。
-- **模型** — 搜索、刷新目录、隐藏模型、每模型传输、价格/上下文/能力。
+- **模型** — 搜索、刷新目录、隐藏模型、每模型传输（或继承默认传输）、价格/上下文/能力。
 - **手动目录条目** — 添加目录中不存在的模型。
 - **生成默认值** — 采样与输出限制。
 - **连接** — 基础地址、超时、输出上限、上下文覆盖。
@@ -248,6 +248,7 @@ DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
 ## 安全说明
 
 - 写入路由要求 loopback 套接字、同源 `Origin`/`Referer` 以及宿主机认证；DNS 名称永远不会被视为 loopback。
+- 更新路由仅在通过本地宿主机校验 `dsh-auth-*` Cookie 后才接受 Desktop 渲染器，与其他写入路由一致。
 - API 密钥通过 DSH 凭据服务解析；浏览器只能获知是否已配置，无法读取密钥值。
 - 自定义端点必须是完整的 `http(s)` 地址，不得包含账号密码或片段；link-local 与 metadata 地址会被拒绝。
 - `/status` 缓存 10 秒；刷新、测试与端点发现路由为单飞并限流。

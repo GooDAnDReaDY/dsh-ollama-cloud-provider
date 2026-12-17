@@ -50,7 +50,6 @@ function liveKey(base: string, id: string): string {
 const FALLBACK_META: OllamaCloudModelMeta = {
   id: '',
   name: '',
-  transport: 'native',
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   maxTokens: DEFAULT_MAX_TOKENS,
   input: ['text'],
@@ -117,7 +116,6 @@ function metaFromLive(entry: LiveModel, caps: Set<string> | undefined): OllamaCl
   return {
     id,
     name: str(entry.display_name) ?? id,
-    transport: base?.transport ?? 'native',
     contextWindow: num(entry.context_window)
       ?? num(entry.max_context_window)
       ?? base?.contextWindow

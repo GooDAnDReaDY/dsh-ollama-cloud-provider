@@ -32,3 +32,12 @@ test('native provider card shows provider, key and model count', () => {
   assert.match(html, /2/)
   assert.match(html, /25%/)
 })
+
+test('provider card shows failed badge instead of loading on fetch failure', () => {
+  const html = renderToStaticMarkup(
+    <OllamaProviderCardView t={(key) => key} state={null} error="network failure" />,
+  )
+  assert.match(html, /failed/)
+  assert.ok(!html.includes('loading'))
+  assert.match(html, /network failure/)
+})

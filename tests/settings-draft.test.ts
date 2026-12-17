@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { HostState } from '../src/client/api.ts'
-import { draftOf, draftPatch, mergeLoadedDraft, patchOf } from '../src/client/settings-draft.ts'
+import { draftOf, draftPatch, mergeLoadedDraft, newAccountDraft, patchOf } from '../src/client/settings-draft.ts'
 
 function state(config: Partial<HostState['config']>): HostState {
   return {
@@ -140,4 +140,24 @@ test('invalid values are reported per field and block the save (#140)', () => {
   assert.match(errors.requestTimeoutMs ?? '', /requestTimeoutMs/)
   assert.match(errors.temperature ?? '', /temperature/)
   assert.throws(() => patchOf(draft), /requestTimeoutMs/)
+})
+
+test('account drafts keep stable uids that never reach the patch', () => {
+  const base = draftOf(state({
+    accounts: [
+      { label: 'A', apiKeyEnv: 'OLLAMA_API_KEY_A' },
+      { label: 'B', apiKeyEnv: 'OLLAMA_API_KEY_B' },
+    ],
+  }))
+  const first = base.accounts[0]?.uid
+  const second = base.accounts[1]?.uid
+  assert.ok(first !== undefined && second !== undefined && first !== second)
+  const added = newAccountDraft('C', 'OLLAMA_API_KEY_C')
+  assert.ok(added.uid !== '' && !base.accounts.some((account) => account.uid === added.uid))
+  const patch = patchOf(base) as { accounts: Array<Record<string, unknown>> }
+  assert.deepEqual(patch.accounts, [
+    { label: 'A', apiKeyEnv: 'OLLAMA_API_KEY_A' },
+    { label: 'B', apiKeyEnv: 'OLLAMA_API_KEY_B' },
+  ])
+  assert.equal('uid' in (patch.accounts[0] ?? {}), false)
 })

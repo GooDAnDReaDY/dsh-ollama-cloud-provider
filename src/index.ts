@@ -1,3 +1,5 @@
+import type { IncomingMessage } from 'node:http'
+
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: pulls the `ctx.attachments` and `ctx.settings` service merges into this program.
 import type {} from '@deepseek-ai/dsh-attachment'
@@ -15,7 +17,7 @@ import { accountLabel, createKeyPool } from './credentials.ts'
 import { registerPluginUpdater } from './plugin-updater.ts'
 import { PROVIDER } from './provider-ids.ts'
 import { flushRequestLog, readRequestHeatmap } from './request-log.ts'
-import { applyRoutes } from './routes.ts'
+import { applyRoutes, defaultVerifyHost } from './routes.ts'
 import { applyOllamaTuiSettings } from './tui-settings.ts'
 import { createUsageReader } from './usage.ts'
 import { OllamaWebFetchProvider, OllamaWebSearchProvider } from './web.ts'
@@ -157,6 +159,7 @@ export function apply(ctx: Context, config: Config): void {
       endpoint: '/dsh-ollama/update',
       packageName: '@goodandready/dsh-ollama-cloud-provider',
       manifestUrl: new URL('../package.json', import.meta.url),
+      verifyHost: (request) => defaultVerifyHost(request as unknown as IncomingMessage),
     }), 'dsh-ollama-cloud-provider: plugin updater')
   })
 }

@@ -57,7 +57,7 @@ export function quotaBars(report: UsageReport | undefined): readonly QuotaBar[] 
       ? ((credits.includedAllowance - credits.includedRemaining) / credits.includedAllowance) * 100
       : 0
     return [
-      bar('included', '', used, {
+      bar('included', 'Included credits', used, {
         detailValues: {
           remaining: credits.includedRemaining,
           allowance: credits.includedAllowance,
@@ -68,8 +68,8 @@ export function quotaBars(report: UsageReport | undefined): readonly QuotaBar[] 
     ]
   }
   return [
-    legacyBar('fiveHour', '', report.legacy?.fiveHour),
-    legacyBar('weekly', '', report.legacy?.weekly),
+    legacyBar('fiveHour', '5-hour window', report.legacy?.fiveHour),
+    legacyBar('weekly', 'Weekly window', report.legacy?.weekly),
   ].filter((entry): entry is QuotaBar => entry !== undefined)
 }
 
@@ -89,12 +89,12 @@ export function windowRows(report: UsageReport | undefined): readonly WindowRow[
   return [
     report.windows.d24 === undefined
       ? undefined
-      : { key: '24h' as const, label: '', labelKey: 'last24h', totals: report.windows.d24 },
+      : { key: '24h' as const, label: 'Last 24 hours', labelKey: 'last24h', totals: report.windows.d24 },
     report.windows.d7 === undefined
       ? undefined
-      : { key: '7d' as const, label: '', labelKey: 'last7d', totals: report.windows.d7 },
+      : { key: '7d' as const, label: 'Last 7 days', labelKey: 'last7d', totals: report.windows.d7 },
     report.windows.d30 === undefined
       ? undefined
-      : { key: '30d' as const, label: '', labelKey: 'last30d', totals: report.windows.d30 },
+      : { key: '30d' as const, label: 'Last 30 days', labelKey: 'last30d', totals: report.windows.d30 },
   ].filter((entry): entry is WindowRow => entry !== undefined)
 }
