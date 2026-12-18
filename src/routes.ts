@@ -86,13 +86,15 @@ function sourceHost(value: string | undefined): string | undefined {
 
 /**
  * The Desktop renderer runs on `dsh-app://app`. Its host fetch has no Origin
- * or Referer, but it carries the host auth cookie and the desktop user agent.
- * The names alone are not proof: verify the cookie against the host's own
- * authenticated API, which rejects forged values with 401/403.
+ * or Referer. DSH Desktop 0.3 forwards `dsh-desktop-session=<secret>` through
+ * its shell proxy (no desktop UA); older builds forwarded `dsh-auth-*` plus the
+ * desktop user agent. The names alone are not proof: verifyHost checks the
+ * cookie against the host's authenticated API, which rejects forged values.
  */
 function desktopShellRequest(req: IncomingMessage): boolean {
   const agent = req.headers['user-agent'] ?? ''
   const cookie = req.headers.cookie ?? ''
+  if (/(?:^|;\s*)dsh-desktop-session=[^;\s]+/.test(cookie)) return true
   return agent.includes('@deepseek-ai/dsh-desktop/') && cookie.includes('dsh-auth-')
 }
 

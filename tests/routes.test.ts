@@ -265,7 +265,7 @@ test('write routes require a same-origin source and a loopback socket', async ()
     pool,
     usage,
     verifyDesktop: async (req: { headers?: { cookie?: string } }) =>
-      req.headers?.cookie === 'dsh-auth-abc=v1.token',
+      req.headers?.cookie === 'dsh-auth-abc=v1.token' || req.headers?.cookie === 'dsh-desktop-session=valid-desktop',
   } as never)
 
   const write = routes.get('/dsh-ollama/config')
@@ -374,6 +374,35 @@ test('write routes require a same-origin source and a loopback socket', async ()
           cookie: 'dsh-auth-abc=v1.token',
           'content-type': 'text/plain',
         },
+        socket: { remoteAddress: '192.168.1.50' },
+      },
+      status: 403,
+    },
+    {
+      name: 'DSH Desktop 0.3 session cookie without UA passes without Origin/Referer',
+      req: {
+        headers: { host: '127.0.0.1:3080', cookie: 'dsh-desktop-session=valid-desktop', 'content-type': 'text/plain' },
+      },
+      status: 415,
+    },
+    {
+      name: 'DSH Desktop 0.3 forged session cookie is rejected by verifyHost',
+      req: {
+        headers: { host: '127.0.0.1:3080', cookie: 'dsh-desktop-session=forged-desktop', 'content-type': 'text/plain' },
+      },
+      status: 403,
+    },
+    {
+      name: 'DSH Desktop 0.3 empty session cookie does not bypass the origin check',
+      req: {
+        headers: { host: '127.0.0.1:3080', cookie: 'dsh-desktop-session=', 'content-type': 'text/plain' },
+      },
+      status: 403,
+    },
+    {
+      name: 'DSH Desktop 0.3 session does not bypass a non-loopback socket',
+      req: {
+        headers: { host: '127.0.0.1:3080', cookie: 'dsh-desktop-session=valid-desktop', 'content-type': 'text/plain' },
         socket: { remoteAddress: '192.168.1.50' },
       },
       status: 403,

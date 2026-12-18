@@ -1,4 +1,9 @@
 # Changelog
+## 0.1.45 ? 2026-12-18
+
+- DSH Desktop 0.3 (#4): write routes and the plugin updater now recognise the `dsh-desktop-session=<secret>` cookie injected by the Desktop shell proxy (still loopback-only and validated by `verifyHost`), while keeping the legacy desktop user-agent + `dsh-auth-*` path. Fixes `403 request origin required` on config/key/test/refresh/update routes.
+- Settings UI: the save error is repeated next to the Save/Discard row so a failed save is visible without scrolling to the top banner.
+
 ## 0.1.44 — 2026-12-17
 
 - UI/Localization: quota bars and spend windows carry English labels for CLI output while the settings page renders localized `labelKey` values; the quota spend table no longer shows blank labels (#175).

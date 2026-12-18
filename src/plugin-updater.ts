@@ -107,6 +107,7 @@ export function isTrustedUpdateRequest(request: Request): boolean {
 function desktopShellRequest(request: Request): boolean {
   const agent = header(request, 'user-agent') ?? ''
   const cookie = header(request, 'cookie') ?? ''
+  if (/(?:^|;\s*)dsh-desktop-session=[^;\s]+/.test(cookie)) return true
   return agent.includes('@deepseek-ai/dsh-desktop/') && cookie.includes('dsh-auth-')
 }
 

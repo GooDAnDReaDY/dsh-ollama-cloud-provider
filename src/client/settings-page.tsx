@@ -922,6 +922,8 @@ export function OllamaCloudSettingsPage(props: {
 
       <PluginUpdateCard t={t} />
 
+      {error === null ? null : <div className="ocl-error" role="alert">{error}</div>}
+
       <div className="ocl-row">
         <button type="button" className="ocl-button ocl-button-primary" disabled={!dirty || saving || !configWritable} onClick={() => { void save() }}>
           {saving ? t('saving') : t('save')}

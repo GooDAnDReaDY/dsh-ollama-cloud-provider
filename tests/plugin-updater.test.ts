@@ -87,4 +87,18 @@ test('desktop shell requests require host verification', async () => {
   }
   assert.equal(await isTrustedReadRequestVerified(read, async () => true), true)
   assert.equal(await isTrustedReadRequestVerified(read, async () => false), false)
+
+  const desktop03 = {
+    method: 'POST',
+    headers: { 'x-dsh-plugin-update': '1', cookie: 'dsh-desktop-session=secret' },
+    socket: desktop.socket,
+  }
+  assert.equal(await isTrustedUpdateRequestVerified(desktop03, async () => true), true)
+  assert.equal(await isTrustedUpdateRequestVerified(desktop03, async () => false), false)
+  const read03 = { headers: { cookie: 'dsh-desktop-session=secret' }, socket: desktop.socket }
+  assert.equal(await isTrustedReadRequestVerified(read03, async () => true), true)
+  assert.equal(await isTrustedUpdateRequestVerified({
+    headers: { ...desktop03.headers, cookie: 'dsh-desktop-session=' },
+    socket: desktop.socket,
+  }, async () => true), false)
 })
