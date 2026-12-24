@@ -23,5 +23,6 @@ export function bestEffortFailed(label: string, error: unknown): void {
   } catch (caught) {
     // Logging must never break the caller.
     void caught
+    return
   }
 }
