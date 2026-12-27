@@ -111,7 +111,7 @@ graph LR
 
 ## Requirements
 
-- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.2.3-0 <0.2.4-0` (desktop and web profiles).
+- **DeepSeek Harness**: `0.2.0-rc.2 || >=0.2.1-rc.2 <0.2.3-0 || >=0.2.2-0 <0.2.3-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.2.3-0 <0.2.4-0 || >=0.4.0-rc.1 <0.5.0-0` (desktop and web profiles).
 - **Node.js**: `>=22.0.0`.
 - **Ollama Cloud Account**: one or more active API keys from Ollama Cloud or a compatible proxy endpoint.
 

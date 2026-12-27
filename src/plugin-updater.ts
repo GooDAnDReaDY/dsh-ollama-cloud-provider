@@ -236,7 +236,7 @@ function runtime(): Runtime {
   const fromArgv = profileFromArgv(process.argv)
   const profileDir = resolve(process.env.DSH_PROFILE_DIR
     ?? fromArgv?.dir
-    ?? resolve(homedir(), '.dsh', 'profiles', 'web'))
+    ?? resolve(process.env.DSH_HOME || resolve(homedir(), '.dsh'), 'profiles', 'web'))
   const selected = process.env.DSH_PROFILE_NAME ?? profileNameFromArgv(process.argv) ?? fromArgv?.name
   const profileName = validProfileName(selected)
     ? selected
