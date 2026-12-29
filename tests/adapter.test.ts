@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,8 @@ import test from 'node:test'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 
 import { OllamaCloudAdapter } from '../src/adapter.ts'
+import { clearCatalogSnapshot } from '../src/catalog-cache.ts'
+import { effectiveModel } from '../src/catalog.ts'
 import { resolveConfig } from '../src/config.ts'
 import { clearContextOverride, setContextOverride } from '../src/context-override.ts'
 
@@ -953,4 +955,396 @@ test('a mid-stream error releases its concurrency slot (#205)', async () => {
   })
   await assert.rejects(collect(adapter.stream(options)))
   assert.deepEqual(adapter.concurrencyCounters('ka'), { inFlight: 0, queued: 0 })
+})
+
+test('falls back to the next model when the primary is exhausted pre-response (#189 AC-1)', async () => {
+  const calls: string[] = []
+  const recorded: Array<{ model: string; outcome: Record<string, unknown> | undefined }> = []
+  const warnings: string[] = []
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { model: string }
+    calls.push(body.model)
+    if (body.model === 'qwen3-coder') {
+      return new Response('{"error":"unavailable"}', { status: 503 })
+    }
+    return ndjson(['{"message":{"content":"fallback ok"},"done":true,"done_reason":"stop"}'])
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      circuitBreakerEnabled: false,
+      fallbackChains: [{ pattern: 'qwen3-coder*', fallbacks: ['deepseek-v3.2'] }],
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    recordRequest: (_provider, model, _purpose, _account, _reason, outcome) => {
+      recorded.push({ model, outcome: outcome as Record<string, unknown> | undefined })
+    },
+    warn: (message) => { warnings.push(message) },
+    ...paths(),
+  })
+  const chunks = await collect(adapter.stream({ ...options, model: 'qwen3-coder' }))
+  assert.deepEqual(calls, ['qwen3-coder', 'deepseek-v3.2'])
+  assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'fallback ok'))
+  const fallback = recorded.find((entry) => entry.outcome?.requestedModel === 'qwen3-coder')
+  assert.equal(fallback?.model, 'deepseek-v3.2')
+  assert.equal(fallback?.outcome?.servedModel, 'deepseek-v3.2')
+  assert.equal(fallback?.outcome?.fallbackReason, 'SERVER')
+  assert.equal(fallback?.outcome?.ok, true)
+  assert.ok(warnings.some((message) => message.includes('qwen3-coder -> deepseek-v3.2')))
+  assert.equal(adapter.routingTrace()[0]?.fallback, true)
+})
+
+test('does not fall back after the primary streamed content (#189 AC-2)', async () => {
+  const calls: string[] = []
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { model: string }
+    calls.push(body.model)
+    return ndjson(['{"message":{"content":"partial"},"done":false}'])
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      circuitBreakerEnabled: false,
+      fallbackChains: [{ pattern: 'qwen3-coder*', fallbacks: ['deepseek-v3.2'] }],
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  await assert.rejects(
+    collect(adapter.stream({ ...options, model: 'qwen3-coder' })),
+    /ended before done:true/i,
+  )
+  assert.deepEqual(calls, ['qwen3-coder'])
+})
+
+test('a cyclic fallback chain tries each model at most once (#189 AC-3)', async () => {
+  const calls: string[] = []
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { model: string }
+    calls.push(body.model)
+    return new Response('{"error":"unavailable"}', { status: 503 })
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      circuitBreakerEnabled: false,
+      fallbackChains: [{ pattern: 'model-a', fallbacks: ['model-b', 'model-a'] }],
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  await assert.rejects(
+    collect(adapter.stream({ ...options, model: 'model-a' })),
+    (error: unknown) => error instanceof Error && (error as { code?: string }).code === 'SERVER',
+  )
+  assert.deepEqual(calls, ['model-a', 'model-b'])
+})
+
+test('vision requests skip fallback models without image support (#189 AC-4)', async () => {
+  const calls: string[] = []
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { model: string }
+    calls.push(body.model)
+    if (body.model === 'primary-vision') {
+      return new Response('{"error":"unavailable"}', { status: 503 })
+    }
+    return ndjson(['{"message":{"content":"seen"},"done":true,"done_reason":"stop"}'])
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      circuitBreakerEnabled: false,
+      manualModels: [
+        { id: 'text-only', image: false },
+        { id: 'vision-model', image: true },
+      ],
+      fallbackChains: [{ pattern: 'primary-vision*', fallbacks: ['text-only', 'vision-model'] }],
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    resolveAttachments: () => ({} as never),
+    fetchImpl,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  const visionOptions: GenerateOptions = {
+    ...options,
+    model: 'primary-vision',
+    messages: [{
+      role: 'user',
+      content: [{
+        type: 'image',
+        offloaded: true,
+        attachment: { attachmentId: 'img-1', name: 'x.png', bytes: 1, width: 1, height: 1 } as never,
+      }],
+    }],
+  }
+  const chunks = await collect(adapter.stream(visionOptions))
+  assert.deepEqual(calls, ['primary-vision', 'vision-model'])
+  assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'seen'))
+})
+
+test('a repaired tool call increments request-log repairedToolCalls and debug log (#197 R-4)', async () => {
+  const recorded: Array<Record<string, unknown> | undefined> = []
+  const debug: string[] = []
+  const fetchImpl = (async () => ndjson([
+    JSON.stringify({
+      message: {
+        tool_calls: [{
+          function: { name: 'read', arguments: '```json\n{"path": "a.ts",}\n```' },
+        }],
+      },
+      done: true,
+      done_reason: 'stop',
+    }),
+  ])) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k' }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    debug: (message) => { debug.push(message) },
+    recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+      recorded.push(outcome as Record<string, unknown> | undefined)
+    },
+    ...paths(),
+  })
+  await collect(adapter.stream(options))
+  assert.equal(recorded.at(-1)?.repairedToolCalls, 1)
+  assert.equal(debug.length, 1)
+  assert.match(debug[0] ?? '', /repaired malformed tool-call arguments/)
+})
+
+test('calibrates the real context limit and retries once with a lower num_ctx (#204 AC-1)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-ollama-calibration-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const base = 'https://context-calibration.example'
+    const bodies: Array<{ options?: { num_ctx?: number } }> = []
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { options?: { num_ctx?: number } }
+      bodies.push(body)
+      if (bodies.length === 1) {
+        return new Response(JSON.stringify({ error: 'context length exceeded: maximum is 65536' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return ndjson(['{"message":{"content":"ok"},"done":true,"done_reason":"stop"}'])
+    }) as typeof fetch
+    const config = resolveConfig({
+      apiKey: 'k',
+      apiBase: base,
+      numCtx: 131072,
+      circuitBreakerEnabled: false,
+    })
+    const adapter = new OllamaCloudAdapter({
+      config: () => config,
+      resolveKey: async () => ({ key: 'k', source: 'test' }),
+      fetchImpl,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    const chunks = await collect(adapter.stream(options))
+    assert.equal(bodies.length, 2)
+    assert.equal(bodies[0]?.options?.num_ctx, 131072)
+    assert.equal(bodies[1]?.options?.num_ctx, 65536)
+    assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'ok'))
+    const cachePath = join(home, 'cache', 'dsh-ollama-cloud', 'catalog.json')
+    const cache = JSON.parse(readFileSync(cachePath, 'utf8')) as {
+      calibrated?: Record<string, { calibratedContextWindow?: number }>
+    }
+    assert.equal(cache.calibrated?.['gpt-oss:120b']?.calibratedContextWindow, 65536)
+    assert.equal(effectiveModel('gpt-oss:120b', config).contextWindow, 65536)
+  } finally {
+    clearCatalogSnapshot()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('prompt-too-long retry never trims messages and returns a clear context error (#204 AC-2)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-ollama-calibration-big-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const bodies: Array<{ options?: { num_ctx?: number }; messages?: unknown }> = []
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { options?: { num_ctx?: number }; messages?: unknown }
+      bodies.push(body)
+      return new Response(JSON.stringify({ error: 'context length exceeded: maximum is 65536' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({ apiKey: 'k', numCtx: 131072, circuitBreakerEnabled: false }),
+      resolveKey: async () => ({ key: 'k', source: 'test' }),
+      fetchImpl,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    await assert.rejects(
+      collect(adapter.stream(options)),
+      (error: unknown) => error instanceof Error
+        && /Actual context limit: 65536 tokens/.test(error.message)
+        && /Reduce the conversation context/.test(error.message),
+    )
+    assert.equal(bodies.length, 2, 'exactly one safe retry')
+    assert.equal(bodies[0]?.options?.num_ctx, 131072)
+    assert.equal(bodies[1]?.options?.num_ctx, 65536)
+    assert.deepEqual(bodies[1]?.messages, bodies[0]?.messages, 'messages must not be trimmed')
+  } finally {
+    clearCatalogSnapshot()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('ordinary 400 responses do not retry or calibrate (#204 AC-3)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-ollama-calibration-400-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    let calls = 0
+    const fetchImpl = (async () => {
+      calls += 1
+      return new Response('{"error":"invalid temperature"}', {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({ apiKey: 'k', numCtx: 131072, circuitBreakerEnabled: false }),
+      resolveKey: async () => ({ key: 'k', source: 'test' }),
+      fetchImpl,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    await assert.rejects(collect(adapter.stream(options)))
+    assert.equal(calls, 1)
+    assert.equal(existsSync(join(home, 'cache', 'dsh-ollama-cloud', 'catalog.json')), false)
+  } finally {
+    clearCatalogSnapshot()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('probes all accounts with bounded timeout and no key leakage (#191 AC-1)', async () => {
+  const keys = [
+    { key: 'good-secret', source: 'test', label: 'A' },
+    { key: 'bad-secret', source: 'test', label: 'B' },
+    { key: 'slow-secret', source: 'test', label: 'C' },
+  ]
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const auth = new Headers(init?.headers).get('authorization')
+    if (auth === 'Bearer good-secret') {
+      return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (auth === 'Bearer bad-secret') {
+      return new Response('{"error":"unauthorized"}', { status: 401 })
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    })
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'good-secret',
+      usageUrl: 'https://probe.example/api/usage',
+    }),
+    resolveKey: async () => keys[0]!,
+    resolveKeys: async () => keys,
+    fetchImpl,
+    probeTimeoutMs: 30,
+    now: () => 1000,
+    ...paths(),
+  })
+  const rows = await adapter.probeAccounts()
+  assert.equal(rows.length, 3)
+  const byId = new Map(rows.map((row) => [row.accountId, row]))
+  assert.equal(byId.get('A')?.ok, true)
+  assert.equal(byId.get('A')?.httpStatus, 200)
+  assert.equal(byId.get('B')?.ok, false)
+  assert.equal(byId.get('B')?.httpStatus, 401)
+  assert.equal(byId.get('C')?.ok, false)
+  assert.match(byId.get('C')?.errorSummary ?? '', /timeout/)
+  assert.equal(byId.get('C')?.httpStatus, null)
+  const serialized = JSON.stringify(rows)
+  for (const key of ['good-secret', 'bad-secret', 'slow-secret']) {
+    assert.equal(serialized.includes(key), false)
+  }
+  for (const row of rows) {
+    assert.equal(typeof row.cooldownUntil, 'number')
+    assert.equal(typeof row.cooldownReason, 'string')
+    assert.equal(typeof row.modelScopedCooldownsCount, 'number')
+  }
+})
+
+test('account probe timeout holds even when fetch ignores AbortSignal (#222)', async () => {
+  const fetchImpl = (async () => new Promise<Response>(() => {})) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k', usageUrl: 'https://probe.example/api/usage' }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+    resolveKeys: async () => [{ key: 'k', source: 'test', label: 'A' }],
+    fetchImpl,
+    probeTimeoutMs: 20,
+    ...paths(),
+  })
+  const rows = await Promise.race([
+    adapter.probeAccounts(),
+    new Promise<never>((_resolve, reject) => {
+      const guard = setTimeout(() => reject(new Error('probe hung past its timeout')), 1_000)
+      guard.unref?.()
+    }),
+  ])
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0]?.ok, false)
+  assert.equal(rows[0]?.httpStatus, null)
+  assert.match(rows[0]?.errorSummary ?? '', /timeout after 20ms/)
+})
+
+test('clearAccountCooldowns resets one account and keeps the other (#191 AC-2)', async () => {
+  const files = paths()
+  let calls = 0
+  const fetchImpl = (async () => {
+    calls += 1
+    return new Response('{"error":"rate limited"}', {
+      status: 429,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'ka', circuitBreakerEnabled: false }),
+    resolveKey: async () => ({ key: 'ka', source: 'test', label: 'A' }),
+    resolveKeys: async () => [
+      { key: 'ka', source: 'test', label: 'A' },
+      { key: 'kb', source: 'test', label: 'B' },
+    ],
+    fetchImpl,
+    recordRequest: () => {},
+    ...files,
+  })
+  await assert.rejects(collect(adapter.stream(options)))
+  assert.equal(calls, 2)
+  assert.equal(adapter.accountHealth('ka')?.reason, 'rate-limit')
+  assert.equal(adapter.accountHealth('kb')?.reason, 'rate-limit')
+  assert.equal(adapter.clearAccountCooldowns('ka'), true)
+  await adapter.flushCooldowns()
+  assert.equal(adapter.accountHealth('ka'), undefined)
+  assert.equal(adapter.accountHealth('kb')?.reason, 'rate-limit')
+  const persisted = JSON.parse(readFileSync(files.cooldownPath, 'utf8')) as { cooldowns: Record<string, unknown> }
+  assert.equal(Object.keys(persisted.cooldowns).length, 1)
+  const directory = files.cooldownPath.slice(0, files.cooldownPath.lastIndexOf('/') >= 0
+    ? files.cooldownPath.lastIndexOf('/')
+    : files.cooldownPath.lastIndexOf('\\'))
+  assert.deepEqual(readdirSync(directory).filter((name) => name.endsWith('.tmp')), [])
 })

@@ -103,6 +103,11 @@ graph LR
 - **Split stream timeouts**: `firstChunkTimeoutMs` bounds the first response event and allows account rotation; `idleChunkTimeoutMs` stops a stalled stream after it started without replaying it; `maxAttemptTimeoutMs` caps a whole attempt.
 - **Per-account concurrency limiter**: `maxConcurrentPerAccount` spreads parallel requests to free accounts, queues excess requests FIFO with cancellation and exposes `inFlight`/`queued` counters in `/state` and `/status`.
 - **Upstream circuit breaker**: opens after consecutive 502/503/504/network/timeout failures, allows one half-open probe and fails fast with a retry hint; strict `Retry-After` (seconds or HTTP date) drives retries and cooldowns with a cap and ±15% jitter.
+- **Tool-call repair**: deterministic normalization of malformed tool-call arguments (markdown fences, trailing commas, raw newlines, double serialization) before events reach DSH. Valid JSON takes the zero-repair fast path; max-tokens truncation is never completed and `repairedToolCalls` is logged to the request log (#197).
+- **Adaptive account health**: optional `routingStrategy: adaptive` scores accounts by decayed error rate and TTFT; cold-start accounts stay neutral, explicit model rules and healthy sticky sessions keep priority, and per-account health is exposed in `/status` (#190).
+- **Model fallback chains**: `fallbackChains` rules (`pattern → fallbacks`) switch to the next model only before streaming starts when every account for the primary model is exhausted (429/503/504/408, model quota, unsupported model). Up to 3 switches per turn, de-duplicated models, vision/tool compatibility checks, and `requestedModel`/`servedModel`/`fallbackReason` in the request log (#189).
+- **Account diagnostics**: `POST /dsh-ollama/accounts/probe` checks all keys with bounded concurrency and an 8-second timeout, never returns keys or raw headers, and powers the Settings **Check all accounts** table; `POST /dsh-ollama/cooldowns/reset` accepts `{ accountId }` for one-account resets (#191).
+- **Context auto-calibration**: context-length rejections are classified, the factual ceiling is extracted and stored as `calibratedContextWindow` for 7 days in the catalog cache, and one safe pre-response retry lowers `num_ctx`; messages are never trimmed and prompt-too-long returns a clear error (#204).
 - **Price estimates** from the published Ollama pricing table, including off-peak rates, with per-model overrides.
 - **Browser UI**:
   - **Settings → Ollama Cloud**: key, balance, accounts, rules, model allowlist, per-model transport, connection settings.
@@ -123,9 +128,9 @@ graph LR
 Install the published package from the registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.48
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.49
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.49
 ```
 
 Restart dsh (or DSH Desktop), then pick **Ollama Cloud** in the model picker.
@@ -153,6 +158,11 @@ when developing the plugin itself; see [Development](#development).
         apiKeyEnv: OLLAMA_API_KEY_2
     activeAccount: ''              # label or credential name to pin
     stickySession: true
+    routingStrategy: ordered       # ordered | adaptive
+    # fallbackChains:
+    #   - pattern: "qwen3-coder*"
+    #     fallbacks: [deepseek-v3.2]
+    #     enabled: true
     showSidebarQuota: false
     planLabel: ''                  # optional, e.g. PRO
 ```
@@ -205,6 +215,8 @@ Every field except `apiKey` is volatile and appears in dsh settings.
 | `accounts` | `[]` | Extra keys with `label` and `apiKeyEnv`. |
 | `modelAccountRules` | `[]` | Glob `pattern → account` routing. |
 | `stickySession` | `true` | Keep one account per conversation. |
+| `routingStrategy` | `ordered` | `ordered` keeps configured/sticky order; `adaptive` prefers the healthier, faster account. |
+| `fallbackChains` | `[]` | Ordered `{ pattern, fallbacks, enabled }` model fallback rules. |
 | `activeAccount` | `""` | Pin one account by label. |
 | `showSidebarQuota` | `false` | Show the sidebar quota card. |
 | `planLabel` | `""` | Optional label next to the provider name. |
@@ -223,7 +235,20 @@ Create a key at <https://ollama.com/settings/keys>. Keys do not expire; `x-api-k
 
 Add a second account in **Settings → Ollama Cloud → Accounts**: give it a name and a credential reference (for example `OLLAMA_API_KEY_2`), paste its key, then Save. The default account always serves first unless `activeAccount` pins another one.
 
-Rotation happens **before any content is streamed**. When the serving key is rejected with an invalid credential, a rate limit or an exhausted quota, the adapter marks that key and retries the same request with the next usable account. A request that already started streaming is not replayed. Cooldowns are stored in `~/.dsh/storages/dsh-ollama/cooldowns.json` keyed by a SHA-256 fingerprint — raw keys are never written. Authentication rejections (401/403) cool keys for 5 minutes instead of locking them for a day, and quota rejections follow provider Retry-After headers. Cooldowns can be cleared at any time via the **Reset cooldowns** button in the Accounts card or by sending `POST /dsh-ollama/cooldowns/reset`.
+Rotation happens **before any content is streamed**. When the serving key is rejected with an invalid credential, a rate limit or an exhausted quota, the adapter marks that key and retries the same request with the next usable account. A request that already started streaming is not replayed. Cooldowns are stored in `~/.dsh/storages/dsh-ollama/cooldowns.json` keyed by a SHA-256 fingerprint — raw keys are never written. Authentication rejections (401/403) cool keys for 5 minutes instead of locking them for a day, and quota rejections follow provider Retry-After headers. Cooldowns can be cleared globally via **Reset cooldowns**, per account via the row/probe action, or by sending `POST /dsh-ollama/cooldowns/reset` with an optional `{ "accountId": "<label>" }` (unknown ids return 404). **Check all accounts** runs a read-only probe and shows status, latency, cooldown reason and model-scoped marks per account; raw keys and headers are never returned.
+
+### Adaptive routing and fallback chains
+
+Set `routingStrategy: adaptive` to rank accounts by a decaying health score (recent errors and TTFT). Accounts without history start neutral; explicit `modelAccountRules` and healthy sticky sessions still win. Per-account health snapshots are included in `GET /dsh-ollama/status`.
+
+`fallbackChains` switches to the next model only when every account for the primary model is exhausted before streaming starts (429/503/504/408, model quota, unsupported model). Models already tried are skipped, at most three switches occur per turn, and vision/tool requests skip fallback models lacking the required capability:
+
+```yaml
+fallbackChains:
+  - pattern: "qwen3-coder*"
+    fallbacks: ["deepseek-v3.2"]
+    enabled: true
+```
 
 ### Model → account rules
 
@@ -250,10 +275,11 @@ Open **Settings → Ollama Cloud**:
 
 - **Key** — status, paste a key, clear it, run **Test connection** against a chosen model. The probe disables thinking so the reply is visible.
 - **Balance and usage** — credit bar or legacy windows, spend windows, warning at 80 % and exhausted at 95 %.
-- **Accounts** — extra keys, per-account spend, pin, remove, set a key, reset cooldowns.
+- **Accounts** — extra keys, per-account spend, pin, remove, set a key, **Check all accounts** diagnostics (latency, status, cooldown reason, model marks), per-account cooldown reset and global reset.
 - **Service status** — reachability probe with latency and the last check time.
 - **Model → account rules** — glob rules.
-- **Routing** — sticky session per conversation.
+- **Routing** — sticky session per conversation and ordered/adaptive routing strategy.
+- **Fallback chains** — ordered model fallback rules with enable toggle.
 - **Models** — search, refresh the live catalog, hide models, override the wire transport per model (or leave it inherited), see price, context and capabilities.
 - **Manual catalog entries** — add models the catalog does not list.
 - **Generation defaults** — sampling and output limits.
@@ -263,7 +289,7 @@ Open **Settings → Ollama Cloud**:
 - **Sidebar** — show or hide the quota card, and an optional plan label (for example `PRO`) shown next to the provider name.
 - **Plugin update** — current/latest version and **Update now**.
 
-The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/cooldowns/reset`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota and includes the circuit breaker state plus per-account `inFlight`/`queued` counters. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
+The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/cooldowns/reset`, `/accounts/probe`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota and includes the circuit breaker state, per-account `inFlight`/`queued` counters and adaptive `health` metrics. `/accounts/probe` is single-flight and rate-limited (5 s), runs at most 3 concurrent read-only checks with an 8 s per-account timeout and returns sanitized rows without keys. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
 
 ## Command
 
@@ -303,7 +329,7 @@ node scripts/probe.mjs
 
 ## Visual verification
 
-The Ollama Cloud settings page in DSH Desktop (dark theme): configured credential, balance and usage, and the connection probe.
+The Ollama Cloud settings page in DSH Desktop (light theme): account diagnostics, routing strategy and model fallback chains.
 
 ![Ollama Cloud settings](media/visual-verification.png)
 
@@ -313,7 +339,8 @@ The Ollama Cloud settings page in DSH Desktop (dark theme): configured credentia
 - The update route accepts the Desktop renderer only when its `dsh-auth-*` cookie passes host verification against the local host, matching the other write routes.
 - API keys are resolved through the DSH credential service; the browser only learns whether a key is configured, never its value.
 - Custom endpoint URLs must be absolute `http(s)` without embedded credentials or fragments; link-local and metadata addresses are refused.
-- `/status` is cached for 10 seconds, while refresh, test and endpoint-discovery routes are single-flight and rate-limited.
+- `/status` is cached for 10 seconds, while refresh, test, endpoint-discovery and account-probe routes are single-flight and rate-limited.
+- The account probe returns only `accountId`, status, latency, cooldown metadata and a sanitized error summary; API keys and raw upstream headers never leave the host.
 
 ## Troubleshooting
 
@@ -325,6 +352,8 @@ The Ollama Cloud settings page in DSH Desktop (dark theme): configured credentia
 - **Update button is disabled** — the DSH CLI entry was not found at runtime; install the exact version with `dsh plugin --profile web add ...@<version>`.
 - **Settings are read-only** — the host's settings service is read-only; Save is disabled and the badge says why.
 - **502/504 from the gateway** — the key rotates to the next account; the routing table shows `rotation`.
+- **Context window exceeded** — the adapter reads the actual limit from the upstream error, caches it for 7 days and retries once with a lower `num_ctx`. If the prompt itself is too large, it returns a clear error with the detected limit and never trims your messages.
+- **Fallback model never used** — fallback switches happen only before streaming starts and only on 429/503/504/408, model quota or unsupported-model errors; vision/tool requests skip models lacking those capabilities.
 
 ## Limitations
 

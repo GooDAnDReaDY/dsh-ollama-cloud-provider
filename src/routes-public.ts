@@ -1,4 +1,12 @@
-import type { ManualModel, ModelOverride, ModelPriceOverride, ResolvedConfig, TransportId } from './config.ts'
+import type {
+  FallbackChain,
+  ManualModel,
+  ModelOverride,
+  ModelPriceOverride,
+  ResolvedConfig,
+  RoutingStrategy,
+  TransportId,
+} from './config.ts'
 import { sanitizeUrl } from './sanitize.ts'
 
 export interface PublicConfig {
@@ -50,6 +58,8 @@ export interface PublicConfig {
   accounts: ReadonlyArray<{ label: string; apiKeyEnv: string }>
   modelAccountRules: ReadonlyArray<{ pattern: string; account: string }>
   stickySession: boolean
+  routingStrategy: RoutingStrategy
+  fallbackChains: readonly FallbackChain[]
   activeAccount: string
   showSidebarQuota: boolean
   planLabel: string
@@ -113,6 +123,12 @@ export function publicConfig(config: ResolvedConfig): PublicConfig {
       account: rule.account,
     })),
     stickySession: config.stickySession,
+    routingStrategy: config.routingStrategy,
+    fallbackChains: config.fallbackChains.map((chain) => ({
+      pattern: chain.pattern,
+      fallbacks: [...chain.fallbacks],
+      enabled: chain.enabled !== false,
+    })),
     activeAccount: config.activeAccount,
     showSidebarQuota: config.showSidebarQuota,
     planLabel: config.planLabel,

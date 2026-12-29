@@ -9,6 +9,7 @@ import {
 import { classifyStreamError } from '../errors.ts'
 import { readBodyText } from './stream-reader.ts'
 import { sseData } from './sse.ts'
+import { repairToolCallArguments } from './tool-call-repair.ts'
 import { uniqueToolCallId } from './tool-call-id.ts'
 
 interface ChatToolCallDelta {
@@ -85,6 +86,7 @@ export async function* parseChatStream(
   idleTimeoutMs: number,
   signal: AbortSignal | undefined,
   firstChunkTimeoutMs = idleTimeoutMs,
+  onRepair?: (kind: string) => void,
 ): AsyncIterable<StreamChunk> {
   if (response.body === null) {
     throw new LlmError('Ollama Cloud returned an empty response body', 'EMPTY_RESPONSE')
@@ -99,7 +101,7 @@ export async function* parseChatStream(
     } catch (error) {
       throw new LlmError('Ollama Cloud sent an invalid JSON response', 'MALFORMED_RESPONSE', { cause: error })
     }
-    yield* parseCompletion(parsed)
+    yield* parseCompletion(parsed, onRepair)
     return
   }
 
@@ -184,29 +186,7 @@ export async function* parseChatStream(
         }
         const argumentsDelta = toolCall.function?.arguments ?? ''
         if (argumentsDelta !== '') entry.args += argumentsDelta
-        if (entry.upstreamId === '' && !entry.started) continue
-        if (!entry.started) {
-          entry.id = ToolCallId(entry.upstreamId)
-          entry.started = true
-          sawContent = true
-          yield { type: 'block-start', index: entry.dshIndex, blockType: 'tool-call' }
-          yield {
-            type: 'tool-call-delta',
-            index: entry.dshIndex,
-            id: entry.id,
-            ...(entry.name === '' ? {} : { name: entry.name }),
-            argumentsDelta: entry.args,
-          }
-          continue
-        }
         sawContent = true
-        yield {
-          type: 'tool-call-delta',
-          index: entry.dshIndex,
-          id: ToolCallId(entry.id),
-          ...(entry.name === '' ? {} : { name: entry.name }),
-          argumentsDelta,
-        }
       }
 
       if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
@@ -217,17 +197,8 @@ export async function* parseChatStream(
   }
 
   for (const entry of toolCalls.values()) {
-    if (entry.started) continue
-    entry.started = true
-    sawContent = true
-    yield { type: 'block-start', index: entry.dshIndex, blockType: 'tool-call' }
-    yield {
-      type: 'tool-call-delta',
-      index: entry.dshIndex,
-      id: ToolCallId(entry.id),
-      ...(entry.name === '' ? {} : { name: entry.name }),
-      argumentsDelta: entry.args,
-    }
+    if (entry.upstreamId !== '') entry.id = ToolCallId(entry.upstreamId)
+    else if (entry.id === undefined || entry.id === '') entry.id = uniqueToolCallId(undefined)
   }
 
   if (!sawContent) {
@@ -237,14 +208,37 @@ export async function* parseChatStream(
     throw new LlmError('Ollama Cloud stream ended before [DONE] or finish_reason', 'TRANSPORT')
   }
 
+  const truncated = finishReason === 'length'
+  const finalized: Array<{
+    entry: { dshIndex: number; id: ToolCallId; name: string; started: boolean }
+    argumentsText: string
+  }> = []
+  for (const entry of toolCalls.values()) {
+    const rawArgs = entry.args === '' ? '{}' : entry.args
+    const repaired = repairToolCallArguments(rawArgs, { truncated })
+    if (!repaired.ok && truncated) continue
+    const argumentsText = repaired.ok ? repaired.argumentsText : rawArgs
+    if (repaired.ok && repaired.repair !== undefined) onRepair?.(repaired.repair)
+    finalized.push({ entry, argumentsText })
+  }
+  for (const { entry, argumentsText } of finalized) {
+    entry.started = true
+    yield { type: 'block-start', index: entry.dshIndex, blockType: 'tool-call' }
+    yield {
+      type: 'tool-call-delta',
+      index: entry.dshIndex,
+      id: ToolCallId(entry.id),
+      ...(entry.name === '' ? {} : { name: entry.name }),
+      argumentsDelta: argumentsText,
+    }
+  }
   if (textIndex !== undefined) {
     yield { type: 'block-end', index: textIndex, block: { type: 'text', text } }
   }
   if (reasoningIndex !== undefined) {
     yield { type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoning } }
   }
-  for (const entry of toolCalls.values()) {
-    if (!entry.started) continue
+  for (const { entry, argumentsText } of finalized) {
     yield {
       type: 'block-end',
       index: entry.dshIndex,
@@ -252,7 +246,7 @@ export async function* parseChatStream(
         type: 'tool-call',
         id: ToolCallId(entry.id),
         name: entry.name,
-        arguments: entry.args === '' ? '{}' : entry.args,
+        arguments: argumentsText,
       },
     }
   }
@@ -261,7 +255,10 @@ export async function* parseChatStream(
 }
 
 /** Non-SSE fallback: one completed response object. */
-async function* parseCompletion(chunk: ChatChunk): AsyncIterable<StreamChunk> {
+async function* parseCompletion(
+  chunk: ChatChunk,
+  onRepair?: (kind: string) => void,
+): AsyncIterable<StreamChunk> {
   const streamError = classifyStreamError(chunk)
   if (streamError !== undefined) throw streamError
   const choice = chunk.choices?.[0]
@@ -284,15 +281,20 @@ async function* parseCompletion(chunk: ChatChunk): AsyncIterable<StreamChunk> {
     index += 1
     sawContent = true
   }
+  const truncated = choice?.finish_reason === 'length'
   for (const call of message?.tool_calls ?? []) {
     const id = uniqueToolCallId(call.id)
     const name = call.function?.name ?? ''
-    const args = call.function?.arguments ?? '{}'
+    const rawArgs = call.function?.arguments ?? '{}'
+    const repaired = repairToolCallArguments(rawArgs, { truncated })
+    sawContent = true
+    if (!repaired.ok && truncated) continue
+    const args = repaired.ok ? repaired.argumentsText : rawArgs
+    if (repaired.ok && repaired.repair !== undefined) onRepair?.(repaired.repair)
     yield { type: 'block-start', index, blockType: 'tool-call' }
     yield { type: 'tool-call-delta', index, id, ...(name === '' ? {} : { name }), argumentsDelta: args }
     yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } }
     index += 1
-    sawContent = true
   }
   if (chunk.usage !== undefined && chunk.usage !== null) yield { type: 'usage', usage: mapUsage(chunk.usage) }
   if (!sawContent) throw new LlmError('Ollama Cloud completed the request without content', 'EMPTY_RESPONSE')

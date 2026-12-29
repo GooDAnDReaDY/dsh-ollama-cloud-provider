@@ -161,3 +161,46 @@ test('health refuses a rebinding Host that only starts with 127 (#135)', async (
   await health({ method: 'GET', headers: { host: '127.0.0.1:3080' }, socket: { remoteAddress: '127.0.0.1' } }, loopback)
   assert.equal(loopback.statusCode, 200)
 })
+
+test('probe route rejects a foreign Origin or non-local Host (#191 AC-3)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = { get: () => undefined, effect: (fn: () => () => void) => { fn(); return () => {} } } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const config = resolveConfig({ apiKey: 'k' })
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter: {
+      listModels: async () => [],
+      accountHealth: () => undefined,
+      routingTrace: () => [],
+      probeAccounts: async () => [],
+      stream: async function* () { yield { type: 'finish', reason: { kind: 'stop' } } },
+    },
+    pool: { resolveAll: async () => [], resolve: async () => { throw new Error('missing') } },
+    usage: { read: async () => undefined, usage: async () => undefined, clear: () => {} },
+    verifyHost: async () => true,
+  } as never)
+  const probe = routes.get('/dsh-ollama/accounts/probe')
+  assert.ok(probe !== undefined)
+  const request = (headers: Record<string, string>): unknown => ({
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {
+      yield Buffer.from('{}')
+    },
+  })
+
+  const foreign = response()
+  await probe(request({ host: '127.0.0.1:3080', origin: 'http://evil.example' }), foreign)
+  assert.equal(foreign.statusCode, 403)
+
+  const remoteHost = response()
+  await probe(request({ host: '198.51.100.50:3080', origin: 'http://198.51.100.50:3080' }), remoteHost)
+  assert.equal(remoteHost.statusCode, 403)
+})

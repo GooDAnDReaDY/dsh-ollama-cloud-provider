@@ -30,6 +30,14 @@ export interface ModelAccountRule {
   account: string
 }
 
+export type RoutingStrategy = 'ordered' | 'adaptive'
+
+export interface FallbackChain {
+  pattern: string
+  fallbacks: string[]
+  enabled?: boolean
+}
+
 export interface ModelPriceOverride {
   input?: number
   output?: number
@@ -150,6 +158,10 @@ export interface Config {
   modelAccountRules?: ModelAccountRule[]
   /** Prefer the last successful account for a conversation. */
   stickySession?: boolean
+  /** Account selection strategy; defaults to the configured order. */
+  routingStrategy?: RoutingStrategy
+  /** Ordered fallback models when every account for the primary model is exhausted. */
+  fallbackChains?: FallbackChain[]
   /** Pinned account label; empty means automatic. */
   activeAccount?: string
   /** Show the quota card in the sidebar. */
@@ -242,6 +254,12 @@ export const Config: z<Config> = z.object({
     account: z.string(),
   })).default([])),
   stickySession: markVolatile(z.boolean().default(true)),
+  routingStrategy: markVolatile(z.union(['ordered', 'adaptive']).default('ordered')),
+  fallbackChains: markVolatile(z.array(z.object({
+    pattern: z.string(),
+    fallbacks: z.array(z.string()),
+    enabled: z.boolean().default(true),
+  })).default([])),
   activeAccount: markVolatile(z.string().default('')),
   showSidebarQuota: markVolatile(z.boolean().default(false)),
   planLabel: markVolatile(z.string().default('')),
@@ -303,6 +321,8 @@ export interface ResolvedConfig {
   accounts: readonly AccountConfig[]
   modelAccountRules: readonly ModelAccountRule[]
   stickySession: boolean
+  routingStrategy: RoutingStrategy
+  fallbackChains: readonly FallbackChain[]
   activeAccount: string
   showSidebarQuota: boolean
   planLabel: string
@@ -485,6 +505,25 @@ export function ruleList(value: unknown): ModelAccountRule[] {
   return out
 }
 
+export function fallbackChainList(value: unknown): FallbackChain[] {
+  if (!Array.isArray(value)) return []
+  const out: FallbackChain[] = []
+  for (const entry of value) {
+    const raw = recordOf(entry)
+    const pattern = typeof raw.pattern === 'string' ? raw.pattern.trim() : ''
+    if (pattern === '' || !Array.isArray(raw.fallbacks)) continue
+    const fallbacks: string[] = []
+    for (const fallback of raw.fallbacks) {
+      if (typeof fallback !== 'string') continue
+      const id = fallback.trim()
+      if (id !== '' && !fallbacks.includes(id)) fallbacks.push(id)
+    }
+    if (fallbacks.length === 0) continue
+    out.push({ pattern, fallbacks, enabled: raw.enabled !== false })
+  }
+  return out
+}
+
 /** Normalize a raw config (possibly bypassing schemastery) into request facts. */
 export function resolveConfig(config: Config): ResolvedConfig {
   const apiKey = typeof config.apiKey === 'string' && config.apiKey.trim() !== ''
@@ -602,6 +641,8 @@ export function resolveConfig(config: Config): ResolvedConfig {
     accounts: Array.isArray(config.accounts) ? config.accounts : [],
     modelAccountRules: ruleList(config.modelAccountRules),
     stickySession: config.stickySession !== false,
+    routingStrategy: config.routingStrategy === 'adaptive' ? 'adaptive' : 'ordered',
+    fallbackChains: fallbackChainList(config.fallbackChains),
     activeAccount: typeof config.activeAccount === 'string' ? config.activeAccount : '',
     showSidebarQuota: config.showSidebarQuota === true,
     planLabel: typeof config.planLabel === 'string' ? config.planLabel.trim() : '',

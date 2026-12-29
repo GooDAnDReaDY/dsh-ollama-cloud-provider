@@ -31,6 +31,7 @@ import { clearStatusCache, probeService, probeServiceCached } from './status.ts'
 import {
   cleanAccounts,
   cleanBooleanRecord,
+  cleanFallbackChains,
   cleanModelAccountRules,
   cleanManualModels,
   cleanModelOverrides,
@@ -385,6 +386,8 @@ function configOps(patch: Record<string, unknown>): Array<{ op: 'set' | 'unset';
   }
   if ('modelAccountRules' in patch) set('modelAccountRules', cleanModelAccountRules(patch.modelAccountRules))
   if ('stickySession' in patch) set('stickySession', patch.stickySession === true)
+  if ('routingStrategy' in patch) set('routingStrategy', patch.routingStrategy === 'adaptive' ? 'adaptive' : 'ordered')
+  if ('fallbackChains' in patch) set('fallbackChains', cleanFallbackChains(patch.fallbackChains))
   if ('activeAccount' in patch) set('activeAccount', patch.activeAccount)
   if ('showSidebarQuota' in patch) set('showSidebarQuota', patch.showSidebarQuota === true)
   if ('planLabel' in patch) set('planLabel', patch.planLabel)
@@ -461,6 +464,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
     }
     const health = hit === undefined ? undefined : deps.adapter.accountHealth(hit.key)
     const counters = hit === undefined ? { inFlight: 0, queued: 0 } : concurrencyOf(deps.adapter, hit.key)
+    const healthScore = hit === undefined ? null : deps.adapter.healthFor?.(hit.key).score ?? null
     accounts.push({
       ...slot,
       configured,
@@ -470,6 +474,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
       mark: health?.reason ?? '',
       inFlight: counters.inFlight,
       queued: counters.queued,
+      healthScore,
       usage: hit === undefined ? null : usageByLabel.get(slot.label) ?? null,
     })
   }
@@ -540,6 +545,8 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
   const modelsGuard = createRouteGuard(2_000)
   const discoverGuard = createRouteGuard(1_000)
   const testGuard = createRouteGuard(2_000)
+  const probeGuard = createRouteGuard(5_000)
+  let probeInflight: { accountId: string | undefined; promise: Promise<unknown[]> } | undefined
   const readOnly = (req: IncomingMessage, res: ServerResponse): boolean => {
     if (req.method !== 'GET') {
       json(res, 405, { error: 'GET required' })
@@ -604,7 +611,17 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
         label: entry.label ?? 'default',
         ...concurrencyOf(deps.adapter, entry.key),
       }))
-      json(res, 200, { ...probe, circuit: circuitOf(deps.adapter), concurrency })
+      const health = resolved.map((entry) => ({
+        label: entry.label ?? 'default',
+        ...deps.adapter.healthFor?.(entry.key) ?? {
+          samples: 0,
+          errorRate: 0,
+          ttftMs: null,
+          lastSuccessAt: null,
+          score: 100,
+        },
+      }))
+      json(res, 200, { ...probe, circuit: circuitOf(deps.adapter), concurrency, health })
     } catch (error) {
       json(res, 200, {
         ok: false,
@@ -658,8 +675,96 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
 
   route('/dsh-ollama/cooldowns/reset', async (req, res) => {
     if (!(await requirePost(req, res, verifyHost))) return
-    deps.adapter.clearCooldowns?.()
-    json(res, 200, { ok: true })
+    let body: Record<string, unknown>
+    try {
+      body = await readJson(req)
+    } catch (error) {
+      json(res, 400, { error: error instanceof Error ? error.message : 'invalid body' })
+      return
+    }
+    const rawAccount = body.accountId
+    if (rawAccount !== undefined && typeof rawAccount !== 'string') {
+      json(res, 400, { error: 'accountId must be a string' })
+      return
+    }
+    const accountId = typeof rawAccount === 'string' ? rawAccount.trim() : ''
+    if (accountId === '') {
+      deps.adapter.clearCooldowns?.()
+      await deps.adapter.flushCooldowns?.()
+      json(res, 200, { ok: true })
+      return
+    }
+    const resolved = await deps.pool.resolveAll(PROVIDER).catch((err: unknown) => {
+      bestEffortFailed('cooldowns reset: pool.resolveAll', err)
+      return []
+    })
+    const entry = resolved.find((candidate) => (candidate.label ?? 'default') === accountId)
+    if (entry === undefined) {
+      json(res, 404, { error: 'unknown account' })
+      return
+    }
+    deps.adapter.clearAccountCooldowns?.(entry.key)
+    await deps.adapter.flushCooldowns?.()
+    json(res, 200, { ok: true, accountId })
+  })
+
+  route('/dsh-ollama/accounts/probe', async (req, res) => {
+    if (!(await requirePost(req, res, verifyHost))) return
+    let body: Record<string, unknown>
+    try {
+      body = await readJson(req)
+    } catch (error) {
+      json(res, 400, { error: error instanceof Error ? error.message : 'invalid body' })
+      return
+    }
+    const rawAccount = body.accountId
+    if (rawAccount !== undefined && typeof rawAccount !== 'string') {
+      json(res, 400, { error: 'accountId must be a string' })
+      return
+    }
+    const accountId = typeof rawAccount === 'string' && rawAccount.trim() !== ''
+      ? rawAccount.trim()
+      : undefined
+    if (accountId !== undefined) {
+      const resolved = await deps.pool.resolveAll(PROVIDER).catch((err: unknown) => {
+        bestEffortFailed('probe: pool.resolveAll', err)
+        return []
+      })
+      if (!resolved.some((candidate) => (candidate.label ?? 'default') === accountId)) {
+        json(res, 404, { error: 'unknown account' })
+        return
+      }
+    }
+    const gate = probeGuard.begin()
+    if (gate === 'busy') {
+      if (probeInflight !== undefined && probeInflight.accountId === accountId) {
+        try {
+          json(res, 200, { ok: true, results: await probeInflight.promise })
+        } catch (error) {
+          json(res, 500, { error: error instanceof Error ? error.message : 'probe failed' })
+        }
+        return
+      }
+      json(res, 429, { error: 'probe already in progress' })
+      return
+    }
+    if (gate !== 'ok') {
+      json(res, 429, { error: 'rate limited; retry shortly' })
+      return
+    }
+    const task = (async (): Promise<unknown[]> => {
+      if (typeof deps.adapter.probeAccounts !== 'function') return []
+      return deps.adapter.probeAccounts(accountId)
+    })()
+    probeInflight = { accountId, promise: task }
+    try {
+      json(res, 200, { ok: true, results: await task })
+    } catch (error) {
+      json(res, 500, { error: error instanceof Error ? error.message : 'probe failed' })
+    } finally {
+      if (probeInflight?.promise === task) probeInflight = undefined
+      probeGuard.end()
+    }
   })
 
   route('/dsh-ollama/config', async (req, res) => {

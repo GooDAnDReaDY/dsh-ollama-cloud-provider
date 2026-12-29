@@ -198,3 +198,67 @@ test('non-SSE JSON body honors firstChunkTimeoutMs and cancellation (#207)', asy
   }
   assert.equal(cancelled, true)
 })
+
+test('repairs malformed OpenAI tool-call arguments before emitting blocks (#197 AC-1)', async () => {
+  const repairs: string[] = []
+  const events = [
+    JSON.stringify({
+      choices: [{
+        delta: {
+          tool_calls: [{
+            index: 0,
+            id: 'call_repair',
+            function: { name: 'read', arguments: '```json\n{"path": "a.ts",}\n```' },
+          }],
+        },
+      }],
+    }),
+    JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+    '[DONE]',
+  ]
+  const chunks: Array<Record<string, unknown>> = []
+  for await (const chunk of parseChatStream(responseOf(events), 1000, undefined, 1000, (kind) => {
+    repairs.push(kind)
+  })) {
+    chunks.push(chunk as unknown as Record<string, unknown>)
+  }
+  const end = chunks.find((chunk) => chunk.type === 'block-end')
+  assert.equal((end?.block as { arguments?: string } | undefined)?.arguments, '{"path":"a.ts"}')
+  assert.deepEqual(repairs, ['markdown-fence'])
+})
+
+test('does not fabricate a max-tokens OpenAI tool call from truncated args (#197 AC-3)', async () => {
+  const chunks = await collect([
+    '{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_cut","function":{"name":"read","arguments":"{\\"content\\": \\"abc"}}]}}]}',
+    '{"choices":[{"delta":{},"finish_reason":"length"}]}',
+    '[DONE]',
+  ])
+  assert.equal(chunks.some((chunk) => chunk.type === 'block-start' && chunk.blockType === 'tool-call'), false)
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'max-tokens' } })
+})
+
+test('starts repaired tool-call blocks before closing text blocks (#223)', async () => {
+  const events = [
+    JSON.stringify({
+      choices: [{
+        delta: {
+          tool_calls: [{
+            index: 0,
+            id: 'call_order',
+            function: { name: 'read', arguments: '{"path":"a.ts",}' },
+          }],
+        },
+      }],
+    }),
+    JSON.stringify({ choices: [{ delta: { content: 'hello' } }] }),
+    JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+    '[DONE]',
+  ]
+  const chunks = await collect(events) as Array<Record<string, unknown>>
+  const toolStart = chunks.findIndex((chunk) => chunk.type === 'block-start' && chunk.blockType === 'tool-call')
+  const firstEnd = chunks.findIndex((chunk) => chunk.type === 'block-end')
+  assert.ok(toolStart >= 0)
+  assert.ok(firstEnd > toolStart, `tool block must start before any block-end: ${JSON.stringify(chunks)}`)
+  const end = chunks.find((chunk) => chunk.type === 'block-end' && (chunk.block as { type?: string }).type === 'tool-call')
+  assert.equal((end?.block as { arguments?: string } | undefined)?.arguments, '{"path":"a.ts"}')
+})

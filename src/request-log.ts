@@ -16,6 +16,11 @@ export interface RequestOutcome {
   at?: number
   ttftMs?: number
   error?: string
+  requestedModel?: string
+  servedModel?: string
+  fallbackReason?: string
+  repairedToolCalls?: number
+  calibratedContextWindow?: number
 }
 
 export interface ModelRequestHeatmap {
@@ -82,6 +87,15 @@ export function recordRequest(
           latencyMs: outcome.latencyMs,
           ...(outcome.ttftMs === undefined ? {} : { ttftMs: outcome.ttftMs }),
           ...(outcome.error === undefined ? {} : { error: outcome.error }),
+          ...(outcome.requestedModel === undefined ? {} : { requestedModel: outcome.requestedModel }),
+          ...(outcome.servedModel === undefined ? {} : { servedModel: outcome.servedModel }),
+          ...(outcome.fallbackReason === undefined ? {} : { fallbackReason: outcome.fallbackReason }),
+          ...(outcome.repairedToolCalls === undefined || outcome.repairedToolCalls <= 0
+            ? {}
+            : { repairedToolCalls: outcome.repairedToolCalls }),
+          ...(outcome.calibratedContextWindow === undefined
+            ? {}
+            : { calibratedContextWindow: outcome.calibratedContextWindow }),
         }),
   })}\n`
   queue = queue.then(async () => {

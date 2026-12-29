@@ -1,3 +1,24 @@
+## 0.1.49 (2026-12-29)
+
+### Added
+- Tool-call repair: deterministic normalization of malformed tool-call arguments (markdown fences, trailing commas, raw newlines/control chars, double-serialized JSON) in native and OpenAI-compatible transports before events reach DSH; valid JSON stays on the fast path, `done_reason=length` payloads are never completed, `repairedToolCalls` is recorded in the request log and repair kinds go to debug logs without argument dumps (#197).
+- Adaptive account health scoring: `routingStrategy: 'adaptive'` ranks accounts by exponentially decayed error rate and TTFT over a bounded 20-sample / 15-minute window; cold-start accounts get a neutral score, explicit `modelAccountRules` and healthy sticky assignments keep priority, degraded sticky accounts soft-rebind, and per-account health snapshots are exposed in `GET /dsh-ollama/status` (#190).
+- Model fallback chains: `fallbackChains` (`pattern`, `fallbacks`, `enabled`) switch models only pre-response when every account for the primary model is exhausted by 429/503/504/408, model quota or `MODEL_UNSUPPORTED`; models are de-duplicated, at most 3 switches per turn, vision/tool requests skip incompatible fallbacks, and `requestedModel` / `servedModel` / `fallbackReason` are recorded in the request log with warnings (#189).
+- Account diagnostics: `POST /dsh-ollama/accounts/probe` performs bounded-concurrency (3) read-only checks with an 8-second per-account timeout, single-flight reuse and a 5-second rate limit, returning sanitized status/latency/cooldown/model-mark rows without keys or raw headers; `POST /dsh-ollama/cooldowns/reset` accepts optional `{ accountId }` for targeted reset with atomic persistence and 404 for unknown accounts (#191).
+- Context auto-calibration: context-length errors are classified with `detectedLimit` parsing (1024..2,000,000 range), `calibratedContextWindow` is persisted atomically to the catalog cache for 7 days, one safe pre-response retry lowers `num_ctx`, messages are never trimmed, and unrecoverable prompt-too-long returns a structured error with the detected limit and advice (#204).
+
+### UI/Settings
+- Accounts card: **Check all accounts** probe results with status, latency, cooldown reason and model marks per account, plus per-account cooldown reset; Routing card gains the ordered/adaptive strategy selector; new collapsible **Fallback chains** card; EN/ZH locale keys added.
+- TUI settings: routing strategy selector and fallback chain rule field.
+
+### Security
+- Probe and targeted cooldown-reset routes use the full write guard (loopback host/socket, same-origin or Desktop shell, host verification, JSON body); probe responses never contain keys or raw upstream headers.
+
+### Fixed
+- Audit fixes: account probe empty catch replaced with `bestEffortFailed` and the per-account timeout now holds even when a custom fetch ignores `AbortSignal` (#222); OpenAI streaming tool-call blocks start before text/reasoning block-end after repair (#223); context-length classification wins over quota wording on 400 responses (#224); stale `modelAccountRules` entries no longer disable adaptive or sticky routing (#225); catalog cache rejects `__proto__`/`constructor`/`prototype` keys (#226); TUI fallback rules preserve `[off]` disabled state, config/settings round-trip tests and account-specific reset button labels added (#227); README/DESIGN/testing docs aligned (#228).
+
+306 tests.
+
 ## 0.1.48 (2026-12-29)
 
 ### Added

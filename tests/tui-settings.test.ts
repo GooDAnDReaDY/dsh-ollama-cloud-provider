@@ -30,4 +30,22 @@ test('TUI section exposes the Ollama fields', () => {
   const account = section.fields.find((field) => field.path[0] === 'activeAccount')
   assert.equal(account?.format?.(undefined), TUI_ACCOUNT_AUTO)
   assert.deepEqual(account?.parse?.('second'), { kind: 'set', value: 'second' })
+  assert.ok(paths.includes('routingStrategy'))
+  assert.ok(paths.includes('fallbackChains'))
+  const strategy = section.fields.find((field) => field.path[0] === 'routingStrategy')
+  assert.deepEqual(strategy?.options?.map((option) => option.value), ['ordered', 'adaptive'])
+  const chains = section.fields.find((field) => field.path[0] === 'fallbackChains')
+  assert.ok(chains !== undefined)
+  const formatted = chains.format?.([
+    { pattern: 'qwen*', fallbacks: ['deepseek'], enabled: false },
+    { pattern: 'llama*', fallbacks: ['gpt-oss'], enabled: true },
+  ])
+  assert.match(String(formatted), /\[off\] qwen\* -> deepseek/)
+  assert.deepEqual(chains.parse?.(String(formatted)), {
+    kind: 'set',
+    value: [
+      { pattern: 'qwen*', fallbacks: ['deepseek'], enabled: false },
+      { pattern: 'llama*', fallbacks: ['gpt-oss'], enabled: true },
+    ],
+  })
 })

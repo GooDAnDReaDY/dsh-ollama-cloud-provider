@@ -161,3 +161,21 @@ test('account drafts keep stable uids that never reach the patch', () => {
   ])
   assert.equal('uid' in (patch.accounts[0] ?? {}), false)
 })
+
+test('routingStrategy and fallbackChains round-trip without losing disabled rules (#227)', () => {
+  const draft = draftOf(state({
+    routingStrategy: 'adaptive',
+    fallbackChains: [{ pattern: 'qwen*', fallbacks: ['deepseek'], enabled: false }],
+  }))
+  assert.equal(draft.routingStrategy, 'adaptive')
+  assert.deepEqual(draft.fallbackChains, [
+    { pattern: 'qwen*', fallbacks: 'deepseek', enabled: false },
+  ])
+  draft.fallbackChains.push({ pattern: 'llama*', fallbacks: 'a, b', enabled: true })
+  const patch = patchOf(draft)
+  assert.equal(patch.routingStrategy, 'adaptive')
+  assert.deepEqual(patch.fallbackChains, [
+    { pattern: 'qwen*', fallbacks: ['deepseek'], enabled: false },
+    { pattern: 'llama*', fallbacks: ['a', 'b'], enabled: true },
+  ])
+})

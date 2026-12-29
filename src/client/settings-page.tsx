@@ -7,12 +7,14 @@ import {
   discoverModels,
   fetchServiceStatus,
   fetchState,
+  probeAccounts,
   refreshModels,
   refreshState,
   resetCooldowns,
   saveConfig,
   saveKey,
   testConnection,
+  type AccountProbeRow,
   type DiscoveryResult,
   type HostState,
   type ModelRow,
@@ -127,6 +129,9 @@ export function OllamaCloudSettingsPage(props: {
   const [discoverError, setDiscoverError] = useState<string | null>(null)
   const [quotaOpenOverride, setQuotaOpenOverride] = useState<boolean | null>(null)
   const [discoverOpenOverride, setDiscoverOpenOverride] = useState<boolean | null>(null)
+  const [probeRows, setProbeRows] = useState<AccountProbeRow[] | null>(null)
+  const [probing, setProbing] = useState(false)
+  const [probeError, setProbeError] = useState<string | null>(null)
 
   const load = useCallback(async (preserveDraft = false) => {
     setLoading(true)
@@ -189,6 +194,34 @@ export function OllamaCloudSettingsPage(props: {
   const handleResetCooldowns = useCallback(async () => {
     try {
       await resetCooldowns()
+      setNotice(t('cooldownsReset'))
+      await refresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : t('failed'))
+    }
+  }, [refresh, t])
+
+  const handleProbeAccounts = useCallback(async () => {
+    setProbing(true)
+    setProbeError(null)
+    try {
+      const result = await probeAccounts()
+      setProbeRows(result.results)
+    } catch (caught) {
+      setProbeError(caught instanceof Error ? caught.message : t('failed'))
+    } finally {
+      setProbing(false)
+    }
+  }, [t])
+
+  const handleResetAccountCooldown = useCallback(async (accountId: string) => {
+    try {
+      await resetCooldowns(accountId)
+      setProbeRows((current) => current === null
+        ? current
+        : current.map((row) => row.accountId === accountId
+          ? { ...row, cooldownUntil: 0, cooldownReason: '' }
+          : row))
       setNotice(t('cooldownsReset'))
       await refresh()
     } catch (caught) {
@@ -474,6 +507,8 @@ export function OllamaCloudSettingsPage(props: {
         <p className="ocl-hint">{t('accountsHint')}</p>
         {draft.accounts.map((account, index) => {
           const known = state.accounts.find((entry) => entry.label === account.label)
+          const rowLabel = known?.label ?? (account.label.trim() === '' ? `account-${index + 2}` : account.label.trim())
+          const probe = probeRows?.find((row) => row.accountId === rowLabel)
           const mark = accountMark(known, t)
           return (
             <div className="ocl-account-block" key={account.uid}>
@@ -504,6 +539,20 @@ export function OllamaCloudSettingsPage(props: {
                   {known?.configured === true ? t('keyConfigured') : t('keyMissing')}
                 </span>
                 {mark === undefined ? null : <span className="ocl-badge ocl-badge-bad">{mark}</span>}
+                {known?.healthScore === undefined || known?.healthScore === null
+                  ? null
+                  : <span className="ocl-badge">{t('healthScore')}: {Math.round(known.healthScore)}</span>}
+                {probe === undefined ? null : (
+                  <>
+                    <span className={`ocl-badge ${probe.ok ? 'ocl-badge-ok' : 'ocl-badge-bad'}`}>
+                      {probe.ok ? t('probeOk') : t('probeFailed')}
+                    </span>
+                    <span className="ocl-badge">{probe.latencyMs} ms</span>
+                    {probe.cooldownUntil > 0
+                      ? <span className="ocl-badge ocl-badge-warn">{t('probeCooldown')}: {probe.cooldownReason}</span>
+                      : null}
+                  </>
+                )}
               </div>
               {known?.usage?.report === undefined
                 ? <p className="ocl-hint">{t('noUsage')}</p>
@@ -579,10 +628,54 @@ export function OllamaCloudSettingsPage(props: {
                 >
                   {t('removeAccount')}
                 </button>
+                <button
+                  type="button"
+                  className="ocl-button"
+                  aria-label={`${t('probeReset')}: ${rowLabel}`}
+                  onClick={() => { void handleResetAccountCooldown(rowLabel) }}
+                >
+                  {t('probeReset')}
+                </button>
               </div>
             </div>
           )
         })}
+        <p className="ocl-hint">{t('probeHint')}</p>
+        {probeError === null ? null : <p className="ocl-error">{probeError}</p>}
+        {probeRows === null ? null : (
+          <div className="ocl-probeResults">
+            <div className="ocl-row">
+              <span className="ocl-label">{t('probeTitle')}</span>
+            </div>
+            {probeRows.length === 0
+              ? <p className="ocl-hint">{t('probeEmpty')}</p>
+              : probeRows.map((row) => (
+                <div className="ocl-row" key={row.accountId} data-probe-account={row.accountId}>
+                  <span className="ocl-model-name">{row.label}</span>
+                  <span className={`ocl-badge ${row.ok ? 'ocl-badge-ok' : 'ocl-badge-bad'}`}>
+                    {row.ok ? t('probeOk') : t('probeFailed')}
+                  </span>
+                  {row.httpStatus === null ? null : <span className="ocl-badge">HTTP {row.httpStatus}</span>}
+                  <span className="ocl-badge">{row.latencyMs} ms</span>
+                  {row.cooldownUntil > 0
+                    ? <span className="ocl-badge ocl-badge-warn">{t('probeCooldown')}: {row.cooldownReason}</span>
+                    : null}
+                  {row.modelScopedCooldownsCount > 0
+                    ? <span className="ocl-badge">{row.modelScopedCooldownsCount} {t('probeModels')}</span>
+                    : null}
+                  {row.errorSummary === '' ? null : <span className="ocl-hint">{row.errorSummary}</span>}
+                  <button
+                    type="button"
+                    className="ocl-button"
+                    aria-label={`${t('probeReset')}: ${row.label}`}
+                    onClick={() => { void handleResetAccountCooldown(row.accountId) }}
+                  >
+                    {t('probeReset')}
+                  </button>
+                </div>
+              ))}
+          </div>
+        )}
         <div className="ocl-row">
           <button
             type="button"
@@ -598,8 +691,13 @@ export function OllamaCloudSettingsPage(props: {
           >
             {t('addAccount')}
           </button>
-          <button type="button" className="ocl-button" onClick={() => { void refresh() }}>
-            {t('checkAllAccounts')}
+          <button
+            type="button"
+            className="ocl-button"
+            disabled={probing}
+            onClick={() => { void handleProbeAccounts() }}
+          >
+            {probing ? t('probing') : t('checkAllAccounts')}
           </button>
           <button type="button" className="ocl-button" onClick={() => { void handleResetCooldowns() }}>
             {t('resetCooldowns')}
@@ -670,6 +768,81 @@ export function OllamaCloudSettingsPage(props: {
           <span>{t('stickySession')}</span>
         </label>
         <p className="ocl-hint">{t('stickySessionHint')}</p>
+        <label className="ocl-field">
+          <span className="ocl-label">{t('routingStrategy')}</span>
+          <select
+            className="ocl-select"
+            aria-label={t('routingStrategy')}
+            value={draft.routingStrategy}
+            onChange={(event) => update({ routingStrategy: event.target.value === 'adaptive' ? 'adaptive' : 'ordered' })}
+          >
+            <option value="ordered">{t('routingStrategyOrdered')}</option>
+            <option value="adaptive">{t('routingStrategyAdaptive')}</option>
+          </select>
+          <span className="ocl-hint">{t('routingStrategyHint')}</span>
+        </label>
+      </details>
+
+      <details className="ocl-card">
+        <summary className="ocl-card-title">{t('fallbackChains')}</summary>
+        <p className="ocl-hint">{t('fallbackChainsHint')}</p>
+        {draft.fallbackChains.map((chain, index) => (
+          <div className="ocl-row" key={index}>
+            <input
+              className="ocl-input"
+              placeholder={t('fallbackPattern')}
+              aria-label={t('fallbackPattern')}
+              value={chain.pattern}
+              onChange={(event) => {
+                const chains = draft.fallbackChains.map((entry, position) =>
+                  position === index ? { ...entry, pattern: event.target.value } : entry)
+                update({ fallbackChains: chains })
+              }}
+            />
+            <input
+              className="ocl-input"
+              placeholder={t('fallbackModels')}
+              aria-label={t('fallbackModels')}
+              value={chain.fallbacks}
+              onChange={(event) => {
+                const chains = draft.fallbackChains.map((entry, position) =>
+                  position === index ? { ...entry, fallbacks: event.target.value } : entry)
+                update({ fallbackChains: chains })
+              }}
+            />
+            <label className="ocl-row">
+              <input
+                type="checkbox"
+                checked={chain.enabled}
+                aria-label={`${t('enabled')} ${chain.pattern}`}
+                onChange={(event) => {
+                  const chains = draft.fallbackChains.map((entry, position) =>
+                    position === index ? { ...entry, enabled: event.target.checked } : entry)
+                  update({ fallbackChains: chains })
+                }}
+              />
+              <span>{t('enabled')}</span>
+            </label>
+            <button
+              type="button"
+              className="ocl-button ocl-button-danger"
+              onClick={() => {
+                update({ fallbackChains: draft.fallbackChains.filter((_, position) => position !== index) })
+              }}
+            >
+              {t('removeFallback')}
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className="ocl-button"
+          onClick={() => update({
+            fallbackChains: [...draft.fallbackChains, { pattern: '', fallbacks: '', enabled: true }],
+          })}
+        >
+          {t('addFallback')}
+        </button>
       </details>
 
       <details className="ocl-card">

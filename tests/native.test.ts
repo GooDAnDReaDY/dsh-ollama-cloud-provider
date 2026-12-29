@@ -281,3 +281,58 @@ test('rejects an oversized NDJSON frame instead of buffering it (#152)', async (
     for await (const _chunk of parseNativeStream(new Response(body), 1000, undefined)) {}
   }, /oversized stream frame/i)
 })
+
+test('repairs fenced tool-call arguments with a trailing comma (#197 AC-1)', async () => {
+  const repairs: string[] = []
+  const line = JSON.stringify({
+    message: {
+      tool_calls: [{
+        function: { name: 'read', arguments: '```json\n{"path": "a.ts",}\n```' },
+      }],
+    },
+    done: true,
+    done_reason: 'stop',
+  })
+  const chunks: Array<Record<string, unknown>> = []
+  for await (const chunk of parseNativeStream(
+    new Response(bodyOf([line])),
+    1000,
+    undefined,
+    1000,
+    (kind) => { repairs.push(kind) },
+  )) {
+    chunks.push(chunk as unknown as Record<string, unknown>)
+  }
+  const end = chunks.find((chunk) => chunk.type === 'block-end')
+  assert.equal(end?.type, 'block-end')
+  assert.deepEqual((end?.block as { arguments?: string } | undefined)?.arguments, '{"path":"a.ts"}')
+  assert.deepEqual(repairs, ['markdown-fence'])
+})
+
+test('a truncated max-tokens tool call is not completed or fabricated (#197 AC-3)', async () => {
+  const line = JSON.stringify({
+    message: {
+      tool_calls: [{
+        function: { name: 'read', arguments: '{"content": "abc' },
+      }],
+    },
+    done: true,
+    done_reason: 'length',
+  })
+  const chunks = await collect([line]) as Array<Record<string, unknown>>
+  assert.equal(chunks.some((chunk) => chunk.type === 'block-start' && chunk.blockType === 'tool-call'), false)
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'max-tokens' } })
+})
+
+test('garbage tool-call arguments pass through without throwing (#197 AC-4)', async () => {
+  const line = JSON.stringify({
+    message: {
+      tool_calls: [{ function: { name: 'read', arguments: 'not json at all' } }],
+    },
+    done: true,
+    done_reason: 'stop',
+  })
+  const chunks = await collect([line]) as Array<Record<string, unknown>>
+  const end = chunks.find((chunk) => chunk.type === 'block-end')
+  assert.equal((end?.block as { arguments?: string } | undefined)?.arguments, 'not json at all')
+})

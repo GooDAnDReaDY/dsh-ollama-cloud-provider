@@ -7,7 +7,7 @@ import {
   type ResolvedConfig,
   type TransportId,
 } from './config.ts'
-import { clearCatalogSnapshot, loadCatalogSnapshot, saveCatalogSnapshot } from './catalog-cache.ts'
+import { calibratedContextWindow, clearCatalogSnapshot, loadCatalogSnapshot, saveCatalogSnapshot } from './catalog-cache.ts'
 import { createAttemptBudget } from './attempt.ts'
 import { GENERATED_MODELS, type OllamaCloudModelMeta } from './models.generated.ts'
 import { formatPrice, priceFor } from './pricing.ts'
@@ -203,7 +203,7 @@ export async function refreshCatalog(
   if (!diskLoaded.has(key)) {
     diskLoaded.add(key)
     const snapshot = await loadCatalogSnapshot(key)
-    if (snapshot !== undefined && !cache.has(key)) {
+    if (snapshot !== undefined && snapshot.ids.length > 0 && !cache.has(key)) {
       cache.set(key, { at: snapshot.at, ids: snapshot.ids })
       for (const [id, meta] of Object.entries(snapshot.meta)) liveMeta.set(liveKey(key, id), meta)
     }
@@ -341,6 +341,7 @@ export function effectiveModel(id: string, config: ResolvedConfig): EffectiveMod
       ?? override?.contextWindow
       ?? manual?.contextWindow
       ?? config.contextWindow
+      ?? calibratedContextWindow(config.apiBase, id)
       ?? meta.contextWindow,
     maxTokens: manual?.maxTokens ?? meta.maxTokens,
     input: (override?.image ?? manual?.image) === true

@@ -49,6 +49,8 @@ export interface PublicConfig {
   accounts: ReadonlyArray<{ label: string; apiKeyEnv: string }>
   modelAccountRules: ReadonlyArray<{ pattern: string; account: string }>
   stickySession: boolean
+  routingStrategy: 'ordered' | 'adaptive'
+  fallbackChains: ReadonlyArray<{ pattern: string; fallbacks: readonly string[]; enabled?: boolean }>
   activeAccount: string
   showSidebarQuota: boolean
   planLabel: string
@@ -61,7 +63,7 @@ export interface RoutingTraceRow {
   provider: string
   model: string
   account: string
-  reason: 'rule' | 'sticky' | 'pinned' | 'default' | 'rotation'
+  reason: 'rule' | 'sticky' | 'pinned' | 'default' | 'rotation' | 'adaptive'
   fallback: boolean
   ok: boolean
   error?: string
@@ -161,7 +163,25 @@ export interface AccountRow {
   active: boolean
   coolingUntil: number
   mark: string
+  healthScore?: number | null
   usage: UsageState | null
+}
+
+export interface AccountProbeRow {
+  accountId: string
+  label: string
+  ok: boolean
+  httpStatus: number | null
+  latencyMs: number
+  cooldownUntil: number
+  cooldownReason: string
+  modelScopedCooldownsCount: number
+  errorSummary: string
+}
+
+export interface AccountProbeResult {
+  ok: boolean
+  results: AccountProbeRow[]
 }
 
 export interface HostState {
@@ -226,8 +246,18 @@ export function discoverModels(apiBase: string, apiKey: string): Promise<Discove
   })
 }
 
-export function resetCooldowns(): Promise<{ ok: true }> {
-  return call('/dsh-ollama/cooldowns/reset', { method: 'POST', body: '{}' })
+export function resetCooldowns(accountId?: string): Promise<{ ok: true; accountId?: string }> {
+  return call('/dsh-ollama/cooldowns/reset', {
+    method: 'POST',
+    body: JSON.stringify(accountId === undefined || accountId === '' ? {} : { accountId }),
+  })
+}
+
+export function probeAccounts(accountId?: string): Promise<AccountProbeResult> {
+  return call<AccountProbeResult>('/dsh-ollama/accounts/probe', {
+    method: 'POST',
+    body: JSON.stringify(accountId === undefined || accountId === '' ? {} : { accountId }),
+  })
 }
 
 export function saveConfig(patch: Record<string, unknown>): Promise<{ ok: true }> {

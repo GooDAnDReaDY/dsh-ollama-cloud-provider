@@ -1,6 +1,7 @@
-import type { ManualModel, ModelOverride, ModelPriceOverride, TransportId } from './config.ts'
+import type { FallbackChain, ManualModel, ModelOverride, ModelPriceOverride, TransportId } from './config.ts'
 import {
   booleanRecord,
+  fallbackChainList,
   manualModelList,
   modelOverrideRecord,
   numberRecord,
@@ -45,6 +46,10 @@ export function cleanStringArray(value: unknown): string[] {
 
 export function cleanModelAccountRules(value: unknown): Array<{ pattern: string; account: string }> {
   return ruleList(value)
+}
+
+export function cleanFallbackChains(value: unknown): FallbackChain[] {
+  return fallbackChainList(value)
 }
 
 export function cleanManualModels(value: unknown): ManualModel[] {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -685,6 +686,55 @@ test('health, status and state expose circuit and concurrency; reset clears the 
   assert.equal(adapter.circuitState().state, 'closed')
 })
 
+test('config route normalizes routingStrategy and fallbackChains (#189, #190, #227)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const mutations: Array<Array<{ path: string[]; value?: unknown }>> = []
+  const settings = {
+    writable: true,
+    describe: () => [],
+    mutate: async (_ns: string, ops: Array<{ path: string[]; value?: unknown }>) => { mutations.push(ops) },
+  }
+  const ctx = {
+    get: (name: string) => name === 'settings' ? settings : undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  applyRoutes(ctx, web, {
+    config: () => resolveConfig({ apiKey: 'k' }),
+    adapter: { accountHealth: () => undefined, routingTrace: () => [], listModels: async () => [] } as never,
+    pool: { resolveAll: async () => [] } as never,
+    usage: { read: async () => null, usage: async () => null, clear: () => {} } as never,
+    verifyHost: async () => true,
+  })
+  const config = routes.get('/dsh-ollama/config')
+  assert.ok(config !== undefined)
+  const res = fakeRes()
+  await config(postJson({
+    routingStrategy: 'adaptive',
+    fallbackChains: [
+      { pattern: ' qwen* ', fallbacks: [' a ', 'a', '', 'b'], enabled: false },
+      { pattern: '', fallbacks: ['x'] },
+    ],
+  }), res)
+  assert.equal(res.statusCode, 200)
+  const ops = mutations[0] ?? []
+  assert.deepEqual(ops.find((op) => op.path[0] === 'routingStrategy'), {
+    op: 'set',
+    path: ['routingStrategy'],
+    value: 'adaptive',
+  })
+  assert.deepEqual(ops.find((op) => op.path[0] === 'fallbackChains'), {
+    op: 'set',
+    path: ['fallbackChains'],
+    value: [{ pattern: 'qwen*', fallbacks: ['a', 'b'], enabled: false }],
+  })
+})
+
 test('config route rejects endpoint URLs that can leak the key (#136)', async () => {
   const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
   const mutations: unknown[] = []
@@ -853,3 +903,282 @@ test('state redacts the credential source (#152)', async () => {
   const body = JSON.parse(res.body()) as { key: { source?: string } }
   assert.equal(body.key.source, 'Bearer [redacted]')
 })
+
+test('probe route returns 3 account diagnostics without leaking keys (#191 AC-1)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const keys = [
+    { key: 'valid-secret-key', source: 'test', label: 'A' },
+    { key: 'invalid-secret-key', source: 'test', label: 'B' },
+    { key: 'timeout-secret-key', source: 'test', label: 'C' },
+  ]
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const auth = new Headers(init?.headers).get('authorization')
+    if (auth === 'Bearer valid-secret-key') return new Response('{}', { status: 200 })
+    if (auth === 'Bearer invalid-secret-key') return new Response('{"error":"unauthorized"}', { status: 401 })
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    })
+  }) as typeof fetch
+  const config = resolveConfig({
+    apiKey: 'valid-secret-key',
+    usageUrl: 'https://probe.example/api/usage',
+  })
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ollama-routes-probe-'))
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => keys[0]!,
+    resolveKeys: async () => keys,
+    fetchImpl,
+    probeTimeoutMs: 30,
+    now: () => 1000,
+    cooldownPath: join(dir, 'cooldowns.json'),
+    stickyPath: join(dir, 'sticky.json'),
+  })
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter,
+    pool: { resolveAll: async () => keys } as never,
+    usage: { read: async () => null, usage: async () => null, clear: () => {} } as never,
+    verifyHost: async () => true,
+  } as never)
+
+  const probe = routes.get('/dsh-ollama/accounts/probe')
+  assert.ok(probe !== undefined)
+  const res = fakeRes()
+  await probe(postJson({}), res)
+  assert.equal(res.statusCode, 200)
+  const body = JSON.parse(res.body()) as {
+    ok: boolean
+    results: Array<{
+      accountId: string
+      ok: boolean
+      httpStatus: number | null
+      latencyMs: number
+      cooldownUntil: number
+      cooldownReason: string
+      modelScopedCooldownsCount: number
+      errorSummary: string
+    }>
+  }
+  assert.equal(body.ok, true)
+  assert.equal(body.results.length, 3)
+  const byId = new Map(body.results.map((row) => [row.accountId, row]))
+  assert.equal(byId.get('A')?.ok, true)
+  assert.equal(byId.get('A')?.httpStatus, 200)
+  assert.equal(byId.get('B')?.ok, false)
+  assert.equal(byId.get('B')?.httpStatus, 401)
+  assert.equal(byId.get('C')?.ok, false)
+  assert.equal(byId.get('C')?.httpStatus, null)
+  assert.match(byId.get('C')?.errorSummary ?? '', /timeout/)
+  assert.equal(JSON.stringify(body).includes('valid-secret-key'), false)
+  assert.equal(JSON.stringify(body).includes('invalid-secret-key'), false)
+  assert.equal(JSON.stringify(body).includes('timeout-secret-key'), false)
+})
+
+test('probe route is single-flight, rate-limited and 404s an unknown account (#191 R-4)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  let probeCalls = 0
+  let release: ((rows: unknown[]) => void) | undefined
+  applyRoutes(ctx, web, {
+    config: () => resolveConfig({ apiKey: 'k' }),
+    adapter: {
+      accountHealth: () => undefined,
+      routingTrace: () => [],
+      probeAccounts: async () => {
+        probeCalls += 1
+        return new Promise((resolve) => { release = resolve })
+      },
+    } as never,
+    pool: {
+      resolveAll: async () => [{ key: 'ka', source: 'test', label: 'A' }],
+    } as never,
+    usage: { read: async () => null, usage: async () => null, clear: () => {} } as never,
+    verifyHost: async () => true,
+  } as never)
+  const probe = routes.get('/dsh-ollama/accounts/probe')
+  assert.ok(probe !== undefined)
+
+  const unknown = fakeRes()
+  await probe(postJson({ accountId: 'ghost' }), unknown)
+  assert.equal(unknown.statusCode, 404)
+  assert.equal(probeCalls, 0)
+
+  const first = fakeRes()
+  const firstCall = probe(postJson({}), first)
+  const startedAt = Date.now()
+  while (release === undefined && Date.now() - startedAt < 2_000) {
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  assert.ok(release !== undefined, 'probe started before the deadline')
+  const second = fakeRes()
+  const secondCall = probe(postJson({}), second)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(probeCalls, 1)
+  release?.([{
+    accountId: 'A',
+    label: 'A',
+    ok: true,
+    httpStatus: 200,
+    latencyMs: 5,
+    cooldownUntil: 0,
+    cooldownReason: '',
+    modelScopedCooldownsCount: 0,
+    errorSummary: '',
+  }])
+  await Promise.all([firstCall, secondCall])
+  assert.equal(first.statusCode, 200)
+  assert.equal(second.statusCode, 200)
+  assert.deepEqual(JSON.parse(first.body()), JSON.parse(second.body()))
+
+  const limited = fakeRes()
+  await probe(postJson({}), limited)
+  assert.equal(limited.statusCode, 429)
+})
+
+test('targeted cooldown reset clears only the named account and rejects unknown ids (#191 AC-2, AC-4)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ollama-routes-reset-'))
+  const keys = [
+    { key: 'key-a', source: 'test', label: 'A' },
+    { key: 'key-b', source: 'test', label: 'B' },
+  ]
+  const config = resolveConfig({ apiKey: 'key-a', circuitBreakerEnabled: false })
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => keys[0]!,
+    resolveKeys: async () => keys,
+    fetchImpl: (async () => new Response('{"error":"rate limited"}', { status: 429 })) as typeof fetch,
+    recordRequest: () => {},
+    cooldownPath: join(dir, 'cooldowns.json'),
+    stickyPath: join(dir, 'sticky.json'),
+  })
+  await assert.rejects(async () => {
+    for await (const _chunk of adapter.stream({
+      provider: 'ollama-cloud',
+      model: 'gpt-oss:120b',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }] }],
+    })) {
+      // cool both accounts
+    }
+  })
+  assert.equal(adapter.accountHealth('key-a')?.reason, 'rate-limit')
+  assert.equal(adapter.accountHealth('key-b')?.reason, 'rate-limit')
+
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter,
+    pool: { resolveAll: async () => keys } as never,
+    usage: { read: async () => null, usage: async () => null, clear: () => {} } as never,
+    verifyHost: async () => true,
+  } as never)
+  const reset = routes.get('/dsh-ollama/cooldowns/reset')
+  assert.ok(reset !== undefined)
+
+  const onlyA = fakeRes()
+  await reset(postJson({ accountId: 'A' }), onlyA)
+  assert.equal(onlyA.statusCode, 200)
+  assert.deepEqual(JSON.parse(onlyA.body()), { ok: true, accountId: 'A' })
+  assert.equal(adapter.accountHealth('key-a'), undefined)
+  assert.equal(adapter.accountHealth('key-b')?.reason, 'rate-limit')
+  const persisted = JSON.parse(await readFile(join(dir, 'cooldowns.json'), 'utf8')) as {
+    cooldowns: Record<string, unknown>
+  }
+  assert.equal(Object.keys(persisted.cooldowns).length, 1)
+
+  const unknown = fakeRes()
+  await reset(postJson({ accountId: 'ghost' }), unknown)
+  assert.equal(unknown.statusCode, 404)
+  assert.equal(adapter.accountHealth('key-b')?.reason, 'rate-limit')
+})
+
+test('status exposes adaptive health metrics per account (#190 R-5)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ollama-routes-health-'))
+  const config = resolveConfig({ apiKey: 'ka', routingStrategy: 'adaptive' })
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => ({ key: 'ka', source: 'test', label: 'A' }),
+    resolveKeys: async () => [{ key: 'ka', source: 'test', label: 'A' }],
+    fetchImpl: (async () => new Response(
+      '{"message":{"content":"ok"},"done":true,"done_reason":"stop"}',
+      { status: 200, headers: { 'content-type': 'application/x-ndjson' } },
+    )) as typeof fetch,
+    recordRequest: () => {},
+    cooldownPath: join(dir, 'cooldowns.json'),
+    stickyPath: join(dir, 'sticky.json'),
+  })
+  await collectAdapter(adapter, {
+    provider: 'ollama-cloud',
+    model: 'gpt-oss:120b',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }] }],
+  })
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter,
+    pool: { resolveAll: async () => [{ key: 'ka', source: 'test', label: 'A' }] } as never,
+    usage: { read: async () => null, usage: async () => null, clear: () => {} } as never,
+    verifyHost: async () => true,
+  } as never)
+  const status = routes.get('/dsh-ollama/status')
+  assert.ok(status !== undefined)
+  const res = fakeRes()
+  await status({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, res)
+  assert.equal(res.statusCode, 200)
+  const body = JSON.parse(res.body()) as {
+    health?: Array<{ label: string; score: number; samples: number; errorRate: number; ttftMs: number | null }>
+  }
+  assert.equal(body.health?.length, 1)
+  assert.equal(body.health?.[0]?.label, 'A')
+  assert.equal(body.health?.[0]?.samples, 1)
+  assert.equal(body.health?.[0]?.errorRate, 0)
+  assert.equal(typeof body.health?.[0]?.score, 'number')
+})
+
+async function collectAdapter(
+  adapter: OllamaCloudAdapter,
+  options: GenerateOptions,
+): Promise<StreamChunk[]> {
+  const chunks: StreamChunk[] = []
+  for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+  return chunks
+}

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { bestEffortFailed } from './best-effort.ts'
+import type { FallbackChain, RoutingStrategy } from './config.ts'
 
 /** Minimal structural copy of the dsh-TUI settings seam. */
 export type TuiSettingsFieldKind = 'text' | 'number' | 'boolean' | 'select'
@@ -50,6 +51,8 @@ export interface OllamaTuiSettingsDeps {
   readonly visibleModels: () => readonly string[]
   readonly activeAccount: () => string
   readonly stickySession: () => boolean
+  readonly routingStrategy?: () => RoutingStrategy
+  readonly fallbackChains?: () => readonly FallbackChain[]
   readonly showSidebarQuota: () => boolean
   readonly planLabel: () => string
   readonly refreshMs?: number
@@ -72,6 +75,30 @@ function numberOrInvalid(text: string): TuiSettingsFieldWrite | undefined {
 function parseModels(text: string): TuiSettingsFieldWrite {
   const ids = text.split(/[,\n]/).map((id) => id.trim()).filter((id) => id !== '')
   return ids.length === 0 ? { kind: 'clear' } : { kind: 'set', value: ids }
+}
+
+function formatFallbackChains(chains: readonly FallbackChain[]): string {
+  return chains
+    .map((chain) => `${chain.enabled === false ? '[off] ' : ''}${chain.pattern} -> ${chain.fallbacks.join(', ')}`)
+    .join('; ')
+}
+
+function parseFallbackChains(text: string): TuiSettingsFieldWrite {
+  const chains: Array<{ pattern: string; fallbacks: string[]; enabled: boolean }> = []
+  for (const part of text.split(';')) {
+    const arrow = part.indexOf('->')
+    if (arrow < 0) continue
+    let pattern = part.slice(0, arrow).trim()
+    let enabled = true
+    if (pattern.startsWith('[off]')) {
+      enabled = false
+      pattern = pattern.slice(5).trim()
+    }
+    const fallbacks = part.slice(arrow + 2).split(',').map((id) => id.trim()).filter((id) => id !== '')
+    if (pattern === '' || fallbacks.length === 0) continue
+    chains.push({ pattern, fallbacks, enabled })
+  }
+  return chains.length === 0 ? { kind: 'clear' } : { kind: 'set', value: chains }
 }
 
 /** Build the terminal settings section without touching a TUI host. */
@@ -147,6 +174,29 @@ export function buildOllamaTuiSection(deps: OllamaTuiSettingsDeps): TuiSettingsS
         label: 'Sticky account per conversation',
         format: (value) => String(value === undefined ? deps.stickySession() : value !== false),
         parse: (text) => ({ kind: 'set', value: text.trim() === 'true' }),
+      },
+      {
+        path: ['routingStrategy'],
+        group: 'advanced',
+        kind: 'select',
+        label: 'Account routing strategy',
+        options: [
+          { value: 'ordered', label: 'Ordered (configured order + sticky)' },
+          { value: 'adaptive', label: 'Adaptive (health score)' },
+        ],
+        format: (value) => String(value ?? deps.routingStrategy?.() ?? 'ordered'),
+        parse: (text) => ({ kind: 'set', value: text.trim() === 'adaptive' ? 'adaptive' : 'ordered' }),
+      },
+      {
+        path: ['fallbackChains'],
+        group: 'advanced',
+        kind: 'text',
+        label: 'Fallback chains',
+        hint: 'Semicolon-separated rules: pattern -> model1, model2. Prefix [off] disables a rule.',
+        format: (value) => formatFallbackChains(
+          Array.isArray(value) ? value as FallbackChain[] : deps.fallbackChains?.() ?? [],
+        ),
+        parse: parseFallbackChains,
       },
       {
         path: ['showSidebarQuota'],
@@ -277,6 +327,8 @@ export function applyOllamaTuiSettings(
     visibleModels: deps.visibleModels(),
     activeAccount: deps.activeAccount(),
     stickySession: deps.stickySession(),
+    routingStrategy: deps.routingStrategy?.() ?? 'ordered',
+    fallbackChains: deps.fallbackChains?.() ?? [],
     showSidebarQuota: deps.showSidebarQuota(),
     planLabel: deps.planLabel(),
   })

@@ -72,6 +72,8 @@ export interface Draft {
   accounts: Array<{ uid: string; label: string; apiKeyEnv: string }>
   modelAccountRules: Array<{ pattern: string; account: string }>
   stickySession: boolean
+  routingStrategy: 'ordered' | 'adaptive'
+  fallbackChains: Array<{ pattern: string; fallbacks: string; enabled: boolean }>
   visibleModels: string[]
   filterModelsByPlan: boolean
   modelVisibility: Record<string, boolean>
@@ -149,6 +151,12 @@ export function draftOf(state: HostState): Draft {
     accounts: state.config.accounts.map((account) => ({ uid: nextAccountUid(), ...account })),
     modelAccountRules: state.config.modelAccountRules.map((rule) => ({ ...rule })),
     stickySession: state.config.stickySession,
+    routingStrategy: state.config.routingStrategy === 'adaptive' ? 'adaptive' : 'ordered',
+    fallbackChains: (state.config.fallbackChains ?? []).map((chain) => ({
+      pattern: chain.pattern,
+      fallbacks: chain.fallbacks.join(', '),
+      enabled: chain.enabled !== false,
+    })),
     visibleModels: state.config.showAllModels ? allIds : [...state.config.visibleModels],
     filterModelsByPlan: state.config.filterModelsByPlan,
     modelVisibility: { ...state.config.modelVisibility },
@@ -309,6 +317,14 @@ export function draftPatch(draft: Draft): DraftPatch {
       .map((rule) => ({ pattern: rule.pattern.trim(), account: rule.account.trim() }))
       .filter((rule) => rule.pattern !== '' && rule.account !== ''),
     stickySession: draft.stickySession,
+    routingStrategy: draft.routingStrategy === 'adaptive' ? 'adaptive' : 'ordered',
+    fallbackChains: draft.fallbackChains
+      .map((chain) => ({
+        pattern: chain.pattern.trim(),
+        fallbacks: stopList(chain.fallbacks),
+        enabled: chain.enabled,
+      }))
+      .filter((chain) => chain.pattern !== '' && chain.fallbacks.length > 0),
     visibleModels: draft.showAll ? [] : draft.visibleModels,
     showAllModels: draft.showAll,
     filterModelsByPlan: draft.filterModelsByPlan,

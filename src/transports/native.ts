@@ -9,6 +9,7 @@ import {
 import { classifyStreamError } from '../errors.ts'
 import { ndjsonObjects } from './ndjson.ts'
 import { uniqueToolCallId } from './tool-call-id.ts'
+import { repairToolCallArguments } from './tool-call-repair.ts'
 
 interface NativeToolCall {
   id?: unknown
@@ -70,6 +71,7 @@ export async function* parseNativeStream(
   idleTimeoutMs: number,
   signal: AbortSignal | undefined,
   firstChunkTimeoutMs = idleTimeoutMs,
+  onRepair?: (kind: string) => void,
 ): AsyncIterable<StreamChunk> {
   if (response.body === null) {
     throw new LlmError('Ollama Cloud returned an empty response body', 'EMPTY_RESPONSE')
@@ -111,12 +113,23 @@ export async function* parseNativeStream(
       yield { type: 'text-delta', index: textIndex, text: content }
     }
 
+    const truncated = chunk.done === true && text(chunk.done_reason) === 'length'
     for (const call of chunk.message?.tool_calls ?? []) {
       const name = text(call.function?.name)
       const rawArguments = call.function?.arguments
-      const argumentsText = typeof rawArguments === 'string'
+      const sourceText = typeof rawArguments === 'string'
         ? rawArguments
         : JSON.stringify(rawArguments ?? {})
+      const repaired = repairToolCallArguments(rawArguments, { truncated })
+      let argumentsText = sourceText
+      if (repaired.ok) {
+        argumentsText = repaired.argumentsText
+        if (repaired.repair !== undefined) onRepair?.(repaired.repair)
+      } else if (truncated) {
+        // A max-tokens cut is never turned into a fabricated tool call.
+        sawContent = true
+        continue
+      }
       const index = nextIndex++
       const id = uniqueToolCallId(call.id)
       toolBlocks.push({ index, id, name, arguments: argumentsText })

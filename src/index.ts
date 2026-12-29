@@ -58,6 +58,7 @@ export function apply(ctx: Context, config: Config): void {
     resolveKeys: (provider) => keys.resolveAll(provider),
     resolveAttachments: () => ctx.get('attachments'),
     warn: (message) => ctx.logger('llm-ollama-cloud').warn(message),
+    debug: (message) => logger.debug(message),
   })
 
   ctx.llm.registerConfigurableProviders([{
@@ -118,6 +119,8 @@ export function apply(ctx: Context, config: Config): void {
         })),
       ],
       visibleModels: () => current().visibleModels,
+      routingStrategy: () => current().routingStrategy,
+      fallbackChains: () => current().fallbackChains,
       activeAccount: () => current().activeAccount,
       stickySession: () => current().stickySession,
       showSidebarQuota: () => current().showSidebarQuota,

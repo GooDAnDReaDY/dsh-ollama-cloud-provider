@@ -85,6 +85,11 @@ graph LR
 - **拆分超时**：`firstChunkTimeoutMs` 限制首个流事件等待并在响应前允许账号轮换；`idleChunkTimeoutMs` 在流开始后遇停顿直接中止而不重试；`maxAttemptTimeoutMs` 限制单次尝试总预算。
 - **按账号并发限制**：`maxConcurrentPerAccount` 将并发请求分散到空闲账号，超额请求进入可取消的 FIFO 队列，并在 `/state` 与 `/status` 暴露 `inFlight`/`queued` 计数。
 - **上游断路器**：连续 502/503/504/网络/超时失败后打开，放行一次 half-open 探测并快速失败并给出重试提示；严格解析 `Retry-After`（秒或 HTTP 日期），用于重试与冷却并带上限与 ±15% 抖动。
+- **工具调用修复**：在事件交给 DSH 之前对工具调用参数做确定性修复（Markdown 代码围栏、尾随逗号、原始换行、双重序列化）；合法 JSON 走快速路径，`length` 截断绝不补全，`repairedToolCalls` 写入请求日志（#197）。
+- **自适应账号健康度**：可选 `routingStrategy: adaptive` 按衰减后的错误率与 TTFT 评分；冷启动账号保持中性，显式模型规则与健康的粘性会话优先，`/status` 暴露每账号健康度（#190）。
+- **模型回退链**：`fallbackChains`（`pattern → fallbacks`）仅在开始流式输出前、主模型所有账号耗尽时（429/503/504/408、模型配额、不支持的模型）切换下一个模型；每回合最多 3 次、去重、跳过不支持图像/工具的模型，请求日志记录 `requestedModel`/`servedModel`/`fallbackReason`（#189）。
+- **账号诊断**：`POST /dsh-ollama/accounts/probe` 以受限并发和 8 秒超时检查全部密钥，不返回密钥或原始响应头，并驱动设置页的「检查全部账号」结果；`POST /dsh-ollama/cooldowns/reset` 支持 `{ accountId }` 单账号重置（#191）。
+- **上下文自动校准**：识别上下文超限错误、提取实际上限并作为 `calibratedContextWindow` 缓存 7 天，在响应前做一次安全的 `num_ctx` 降级重试；绝不裁剪消息，提示词过长时返回明确错误（#204）。
 - **成本透明估算**：依据官方发布的价目表（包含闲时优惠折扣）进行费用估算，支持按模型覆盖价格。
 - **Web UI 与交互卡片**：
   - **设置 → Ollama Cloud**：密钥配置、余额显示、账号池管理、模型白名单与协议切换。
@@ -104,9 +109,9 @@ graph LR
 从 registry 安装已发布版本：
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.48
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.49
 # DSH 桌面端：
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.49
 ```
 
 安装完成后重启 dsh 或 DSH 桌面端，在模型列表中选择 **Ollama Cloud** 即可。
@@ -144,6 +149,11 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
         apiKeyEnv: OLLAMA_API_KEY_2
     activeAccount: ''              # 固定指定活跃账号
     stickySession: true
+    routingStrategy: ordered       # ordered | adaptive
+    # fallbackChains:
+    #   - pattern: "qwen3-coder*"
+    #     fallbacks: [deepseek-v3.2]
+    #     enabled: true
     showSidebarQuota: false
     planLabel: ''                  # 可选，例如 PRO
 ```
@@ -196,6 +206,8 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
 | `accounts` | `[]` |
 | `modelAccountRules` | `[]` |
 | `stickySession` | `true` |
+| `routingStrategy` | `ordered`（`ordered` \| `adaptive`） |
+| `fallbackChains` | `[]` |
 | `activeAccount` | `""` |
 | `showSidebarQuota` | `false` |
 | `planLabel` | `""` |
@@ -212,7 +224,20 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
 
 ### 多账号轮换与冷却重置
 
-多账号在首字输出前自动轮换。鉴权失败（401/403）进入 5 分钟冷却期，配额错误遵循 Retry-After 响应头。可在设置页中通过「重置冷却」按钮或调用 `POST /dsh-ollama/cooldowns/reset` 随时清除冷却状态。
+多账号在首字输出前自动轮换。鉴权失败（401/403）进入 5 分钟冷却期，配额错误遵循 Retry-After 响应头。可在设置页中通过「重置冷却」全局重置，或按账号行/探测结果重置，或调用 `POST /dsh-ollama/cooldowns/reset` 并传入可选的 `{ "accountId": "<标签>" }`（未知账号返回 404）。「检查全部账号」执行只读探测并显示每个账号的状态、延迟、冷却原因与模型级标记，绝不返回密钥或原始响应头。
+
+### 自适应路由与回退链
+
+设置 `routingStrategy: adaptive` 可按衰减的错误率与 TTFT 评分选择账号；无历史账号从中间分开始，显式 `modelAccountRules` 与健康粘性会话仍优先。`/status` 包含每账号的健康度快照。
+
+`fallbackChains` 仅在主模型所有账号于流式输出前耗尽时（429/503/504/408、模型配额、不支持的模型）切换到下一个模型；已尝试模型跳过，每回合最多切换 3 次，图像/工具请求会跳过缺少相应能力的模型：
+
+```yaml
+fallbackChains:
+  - pattern: "qwen3-coder*"
+    fallbacks: ["deepseek-v3.2"]
+    enabled: true
+```
 
 ### 模型到账号路由规则
 
@@ -224,7 +249,7 @@ modelAccountRules:
 
 ## 界面与视觉验收
 
-DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
+DSH Desktop（浅色主题）中的 Ollama Cloud 设置与用量面板：账号诊断、路由策略与模型回退链。
 
 ![Ollama Cloud 设置](media/visual-verification.png)
 
@@ -233,10 +258,11 @@ DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
 在 **设置 → Ollama Cloud** 中：
 - **密钥** — 状态、粘贴、清除、测试连接。
 - **余额与用量** — 额度条、支出窗口、80%/95% 提示。
-- **账号** — 额外密钥、花费、固定、移除、设置密钥、重置冷却。
+- **账号** — 额外密钥、花费、固定、移除、设置密钥、「检查全部账号」诊断（延迟、状态、冷却原因、模型标记）、单账号冷却重置与全局重置。
 - **服务状态** — 可用性、延迟与最近检查时间。
 - **模型→账号规则** — glob 规则。
-- **路由** — 会话粘性。
+- **路由** — 会话粘性与 ordered/adaptive 路由策略。
+- **回退链** — 可启用的有序模型回退规则。
 - **模型** — 搜索、刷新目录、隐藏模型、每模型传输（或继承默认传输）、价格/上下文/能力。
 - **手动目录条目** — 添加目录中不存在的模型。
 - **生成默认值** — 采样与输出限制。
@@ -264,7 +290,8 @@ DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
 - 更新路由仅在通过本地宿主机校验 `dsh-auth-*` Cookie 后才接受 Desktop 渲染器，与其他写入路由一致。
 - API 密钥通过 DSH 凭据服务解析；浏览器只能获知是否已配置，无法读取密钥值。
 - 自定义端点必须是完整的 `http(s)` 地址，不得包含账号密码或片段；link-local 与 metadata 地址会被拒绝。
-- `/status` 缓存 10 秒；刷新、测试与端点发现路由为单飞并限流。
+- `/status` 缓存 10 秒；刷新、测试、端点发现与账号探测路由为单飞并限流。
+- 账号探测只返回状态、延迟、冷却元数据与脱敏错误摘要；API 密钥与上游原始响应头不会离开本机。
 
 ## 故障排查
 
@@ -276,6 +303,8 @@ DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
 - **更新按钮不可用** — 运行时未找到 DSH CLI；使用 `dsh plugin --profile web add ...@<版本>` 安装精确版本。
 - **设置为只读** — 宿主的设置服务为只读；保存已禁用，徽章会说明原因。
 - **网关 502/504** — 密钥会切换到下一个账号；路由表中会显示 `rotation`。
+- **上下文窗口超限** — 适配器会从上游错误中读取实际上限、缓存 7 天并用更低的 `num_ctx` 做一次安全重试；若提示词本身过长则返回带实际上限的明确错误，绝不静默裁剪消息。
+- **回退模型未生效** — 回退只在流式输出开始前且遇到 429/503/504/408、模型配额或模型不支持时触发；图像/工具请求会跳过缺少能力的模型。
 
 ## 限制与注意事项
 

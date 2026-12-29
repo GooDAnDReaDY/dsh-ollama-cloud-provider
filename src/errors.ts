@@ -49,6 +49,43 @@ function isQuotaText(detail: string): boolean {
     || detail.includes('allowance')
 }
 
+const CONTEXT_LIMIT_MIN = 1024
+const CONTEXT_LIMIT_MAX = 2_000_000
+
+export function isContextLengthText(text: string): boolean {
+  const detail = text.toLowerCase()
+  return detail.includes('context length')
+    || detail.includes('context_length')
+    || detail.includes('num_ctx')
+    || detail.includes('maximum context')
+    || detail.includes('context window exceeded')
+    || detail.includes('prompt too long')
+    || detail.includes('too many tokens')
+}
+
+const LIMIT_PATTERNS: readonly RegExp[] = [
+  /\bmaximum(?:\s+(?:allowed|context|token|tokens))?(?:\s+(?:length|size|window))?\s*(?:is|of|:|=)\s*(\d[\d,_]*)/i,
+  /\bmax(?:imum)?\s+context(?:\s+(?:length|window|size))?\s*(?:is|of|:|=)?\s*(\d[\d,_]*)/i,
+  /\bcontext\s+(?:length|window)\s*(?:exceeded|exceeds|too\s+long)?[^0-9]{0,24}(\d[\d,_]{3,})/i,
+  /\bnum_ctx\b[^0-9]{0,20}(\d[\d,_]*)/i,
+  /\blimit\s*(?:is|of|:|=)\s*(\d[\d,_]*)/i,
+  /(\d[\d,_]{3,})\s*tokens?\b/i,
+]
+
+/** Parse the factual context ceiling from an upstream error message. */
+export function parseContextLimit(text: string): number | undefined {
+  for (const pattern of LIMIT_PATTERNS) {
+    const match = pattern.exec(text)
+    if (match === null) continue
+    const raw = match[1]
+    if (raw === undefined) continue
+    const value = Number(raw.replace(/[,_]/g, ''))
+    if (!Number.isInteger(value) || value < CONTEXT_LIMIT_MIN || value > CONTEXT_LIMIT_MAX) continue
+    return value
+  }
+  return undefined
+}
+
 /**
  * Classify an unclassified provider status with the harness `HTTP_<number>`
  * code. `BuiltinLlmFailureCode` accepts that shape for any status, so a status
@@ -71,8 +108,9 @@ export function classifyResponseError(status: number, text: string, headers: Hea
   const retry = retryAfterMs(headers)
   const options = { status, ...(retry === undefined || retry <= 0 ? {} : { providerRetryAfterMs: retry }) }
   const quota = isQuotaText(detail)
+  const contextExceeded = isContextWindowExceededError(detail) || isContextLengthText(detail)
 
-  if (status === 402 || (quota && status !== 401)) {
+  if (status === 402 || (quota && status !== 401 && !contextExceeded)) {
     return new LlmError(`Ollama Cloud quota is exhausted: ${message}`, 'QUOTA', options)
   }
   if (status === 401 || status === 403) {
@@ -94,9 +132,13 @@ export function classifyResponseError(status: number, text: string, headers: Hea
   if (status === 429) {
     return new LlmError(`Ollama Cloud rate-limited the request: ${message}`, 'RATE_LIMIT', options)
   }
-  if (isContextWindowExceededError(detail)) {
+  if (contextExceeded) {
+    const limit = parseContextLimit(detail)
+    const advice = limit === undefined
+      ? 'Reduce the conversation context or adjust num_ctx.'
+      : `Actual context limit: ${limit} tokens. Reduce the conversation context or adjust num_ctx.`
     return new LlmError(
-      `Ollama Cloud rejected the request: context window exceeded: ${message}`,
+      `Ollama Cloud rejected the request: context window exceeded: ${message}. ${advice}`,
       CONTEXT_WINDOW_EXCEEDED_CODE,
       options,
     )

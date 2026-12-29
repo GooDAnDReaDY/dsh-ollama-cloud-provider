@@ -24,6 +24,7 @@ import { createRoot } from 'react-dom/client'
 import type { HostState, UpdateStatus } from '../src/client/api.ts'
 import { dictionaries } from '../src/client/locales.ts'
 import { draftOf, patchOf } from '../src/client/settings-draft.ts'
+import { OllamaCloudSettingsPage } from '../src/client/settings-page.tsx'
 import { PluginUpdateCardView } from '../src/client/update-card.tsx'
 import { OllamaProviderCardView } from '../src/client/provider-card.tsx'
 
@@ -360,4 +361,113 @@ test('UI action: OllamaProviderCardView interactive states, model counts, and un
     root.unmount()
   })
   assert.equal(div.innerHTML, '')
+})
+
+test('UI action: "Check all accounts" renders probe statuses and resets one account (#191 AC-1)', async () => {
+  const { div, root } = createContainer()
+  const originalFetch = globalThis.fetch
+  const resetBodies: unknown[] = []
+  let probeCalls = 0
+  const state = {
+    ...sampleState,
+    accounts: [],
+    usage: null,
+    routing: [],
+    revision: 1,
+    configWritable: true,
+    config: {
+      ...sampleState.config,
+      accounts: [
+        { label: 'Alpha', apiKeyEnv: 'OLLAMA_API_KEY_1' },
+        { label: 'Beta', apiKeyEnv: 'OLLAMA_API_KEY_2' },
+        { label: 'Gamma', apiKeyEnv: 'OLLAMA_API_KEY_3' },
+      ],
+    },
+  } as HostState
+  const probeRows = [
+    {
+      accountId: 'Alpha', label: 'Alpha', ok: true, httpStatus: 200, latencyMs: 42,
+      cooldownUntil: 0, cooldownReason: '', modelScopedCooldownsCount: 0, errorSummary: '',
+    },
+    {
+      accountId: 'Beta', label: 'Beta', ok: false, httpStatus: 401, latencyMs: 90,
+      cooldownUntil: 0, cooldownReason: '', modelScopedCooldownsCount: 0, errorSummary: 'HTTP 401',
+    },
+    {
+      accountId: 'Gamma', label: 'Gamma', ok: false, httpStatus: null, latencyMs: 30,
+      cooldownUntil: 9_999_999, cooldownReason: 'rate-limit', modelScopedCooldownsCount: 1,
+      errorSummary: 'timeout after 8000ms',
+    },
+  ]
+  const json = (value: unknown): Response => new Response(JSON.stringify(value), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/dsh-ollama/state')) return json(state)
+    if (url.includes('/dsh-ollama/refresh')) return json(state)
+    if (url.includes('/dsh-ollama/status')) {
+      return json({ ok: true, status: 200, latencyMs: 4, checkedAt: new Date(0).toISOString() })
+    }
+    if (url.includes('/dsh-ollama/update')) {
+      return json({
+        packageName: '@goodandready/dsh-ollama-cloud-provider',
+        currentVersion: '0.1.49',
+        latestVersion: '0.1.49',
+        latestCheckFailed: false,
+        updateAvailable: false,
+        profileName: 'web',
+        canAutoUpdate: true,
+      } satisfies UpdateStatus)
+    }
+    if (url.includes('/dsh-ollama/accounts/probe')) {
+      probeCalls += 1
+      return json({ ok: true, results: probeRows })
+    }
+    if (url.includes('/dsh-ollama/cooldowns/reset')) {
+      resetBodies.push(JSON.parse(String(init?.body ?? '{}')))
+      return json({ ok: true, accountId: 'Alpha' })
+    }
+    return json({ ok: true })
+  }) as typeof fetch
+  try {
+    const t = (key: string): string => (dictionaries.en as Record<string, string>)[key] ?? key
+    await act(async () => {
+      root.render(<OllamaCloudSettingsPage t={t} />)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    const checkButton = Array.from(div.querySelectorAll('button'))
+      .find((button) => button.textContent === t('checkAllAccounts')) as HTMLButtonElement | undefined
+    assert.ok(checkButton !== undefined)
+    await act(async () => {
+      checkButton.dispatchEvent(new win.Event('click', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    assert.equal(probeCalls, 1)
+    const rows = Array.from(div.querySelectorAll('[data-probe-account]')) as HTMLElement[]
+    assert.equal(rows.length, 3)
+    const text = rows.map((row) => row.textContent ?? '').join('\n')
+    assert.match(text, /Alpha/)
+    assert.match(text, /42 ms/)
+    assert.match(text, /Failed/)
+    assert.match(text, /Cooldown: rate-limit/)
+    const alphaRow = rows.find((row) => row.getAttribute('data-probe-account') === 'Alpha')
+    assert.ok(alphaRow !== undefined)
+    const resetButton = Array.from(alphaRow.querySelectorAll('button'))
+      .find((button) => button.textContent === t('probeReset')) as HTMLButtonElement | undefined
+    assert.ok(resetButton !== undefined)
+    assert.equal(resetButton.getAttribute('aria-label'), `${t('probeReset')}: Alpha`)
+    await act(async () => {
+      resetButton.dispatchEvent(new win.Event('click', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    assert.deepEqual(resetBodies, [{ accountId: 'Alpha' }])
+  } finally {
+    globalThis.fetch = originalFetch
+    await act(async () => { root.unmount() })
+    div.remove()
+  }
 })
