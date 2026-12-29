@@ -100,6 +100,9 @@ graph LR
 - **Multi-account rotation** before any content is streamed: 401/403/429 and quota rejections mark a key and retry with the next one. Cooldowns persist across restarts.
 - **Model-scoped marks**: an unsupported model or a per-model quota rejection marks only that key+model for five minutes; other and free models keep using the account.
 - **Sticky accounts** per conversation, plus model → account glob rules.
+- **Split stream timeouts**: `firstChunkTimeoutMs` bounds the first response event and allows account rotation; `idleChunkTimeoutMs` stops a stalled stream after it started without replaying it; `maxAttemptTimeoutMs` caps a whole attempt.
+- **Per-account concurrency limiter**: `maxConcurrentPerAccount` spreads parallel requests to free accounts, queues excess requests FIFO with cancellation and exposes `inFlight`/`queued` counters in `/state` and `/status`.
+- **Upstream circuit breaker**: opens after consecutive 502/503/504/network/timeout failures, allows one half-open probe and fails fast with a retry hint; strict `Retry-After` (seconds or HTTP date) drives retries and cooldowns with a cap and ±15% jitter.
 - **Price estimates** from the published Ollama pricing table, including off-peak rates, with per-model overrides.
 - **Browser UI**:
   - **Settings → Ollama Cloud**: key, balance, accounts, rules, model allowlist, per-model transport, connection settings.
@@ -107,7 +110,7 @@ graph LR
   - **Center quota panel**: spend windows, spend by model, accounts, routing trace, usage analytics and a request heatmap.
 - **`/ollama` command** for status, usage, balance, accounts, models, rules and `test [model]`.
 - **TUI settings section** for terminal profiles.
-- **One-click plugin update** in Settings → Ollama Cloud.
+- **One-click plugin update** in Settings → Ollama Cloud; resolves the target profile through `DSH_PROFILE_DIR`, `DSH_HOME` or `~/.dsh` and refuses installs when the profile name and directory conflict.
 
 ## Requirements
 
@@ -120,9 +123,9 @@ graph LR
 Install the published package from the registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.45
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.48
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.45
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
 ```
 
 Restart dsh (or DSH Desktop), then pick **Ollama Cloud** in the model picker.
@@ -169,8 +172,17 @@ Every field except `apiKey` is volatile and appears in dsh settings.
 | `transport` | `native` | Default wire protocol. |
 | `modelTransports` | `{}` | Per-model protocol override. |
 | `requestTimeoutMs` | `300000` | Response-header timeout per attempt. |
-| `streamIdleTimeoutMs` | `300000` | Max gap between stream chunks. |
-| `attemptTimeoutMs` | `0` | Whole-attempt budget; `0` disables it. |
+| `streamIdleTimeoutMs` | `300000` | Max gap between stream chunks (legacy fallback). |
+| `firstChunkTimeoutMs` | `attemptTimeoutMs` or `streamIdleTimeoutMs` | Max wait for the first stream event; pre-response timeout allows rotation. |
+| `idleChunkTimeoutMs` | `streamIdleTimeoutMs` | Max pause between stream chunks after the stream started; aborts without retry. |
+| `attemptTimeoutMs` | `0` | Whole-attempt budget; `0` disables it (kept as fallback). |
+| `maxAttemptTimeoutMs` | `attemptTimeoutMs` | Effective whole-attempt budget cap. |
+| `maxConcurrentPerAccount` | `0` | Max in-flight requests per account; `0` disables the limiter. |
+| `queueTimeoutMs` | `15000` | Max wait in the concurrency queue. |
+| `circuitBreakerEnabled` | `true` | Enable the upstream circuit breaker. |
+| `circuitBreakerFailureThreshold` | `5` | Consecutive upstream failures that open the circuit. |
+| `circuitBreakerWindowMs` | `60000` | Window for counting consecutive failures. |
+| `circuitBreakerOpenMs` | `30000` | Open duration before the half-open probe (backoff up to 120 s). |
 | `retryMaxRetries` | `0` | In-adapter retries before rotation. |
 | `retryBaseDelayMs` | `250` | Backoff base. |
 | `retryMaxDelayMs` | `2000` | Backoff cap. |
@@ -246,11 +258,12 @@ Open **Settings → Ollama Cloud**:
 - **Manual catalog entries** — add models the catalog does not list.
 - **Generation defaults** — sampling and output limits.
 - **Connection** — native and OpenAI bases, usage and balance endpoints, transport, timeouts, output cap and context override.
+- **Timeouts & protection** — split first-chunk/idle/max-attempt timeouts, per-account concurrency limit and queue timeout, and circuit breaker settings.
 - **Discover** — probe an unsaved endpoint with a one-shot key before saving it.
 - **Sidebar** — show or hide the quota card, and an optional plan label (for example `PRO`) shown next to the provider name.
 - **Plugin update** — current/latest version and **Update now**.
 
-The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/cooldowns/reset`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
+The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/cooldowns/reset`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota and includes the circuit breaker state plus per-account `inFlight`/`queued` counters. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
 
 ## Command
 

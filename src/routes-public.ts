@@ -11,7 +11,16 @@ export interface PublicConfig {
   modelTransports: Readonly<Record<string, TransportId>>
   requestTimeoutMs: number
   streamIdleTimeoutMs: number
+  firstChunkTimeoutMs: number
+  idleChunkTimeoutMs: number
   attemptTimeoutMs: number
+  maxAttemptTimeoutMs: number
+  maxConcurrentPerAccount: number
+  queueTimeoutMs: number
+  circuitBreakerEnabled: boolean
+  circuitBreakerFailureThreshold: number
+  circuitBreakerWindowMs: number
+  circuitBreakerOpenMs: number
   retryMaxRetries: number
   retryBaseDelayMs: number
   retryMaxDelayMs: number
@@ -59,7 +68,16 @@ export function publicConfig(config: ResolvedConfig): PublicConfig {
     modelTransports: config.modelTransports,
     requestTimeoutMs: config.requestTimeoutMs,
     streamIdleTimeoutMs: config.streamIdleTimeoutMs,
+    firstChunkTimeoutMs: config.firstChunkTimeoutMs,
+    idleChunkTimeoutMs: config.idleChunkTimeoutMs,
     attemptTimeoutMs: config.attemptTimeoutMs,
+    maxAttemptTimeoutMs: config.maxAttemptTimeoutMs,
+    maxConcurrentPerAccount: config.maxConcurrentPerAccount,
+    queueTimeoutMs: config.queueTimeoutMs,
+    circuitBreakerEnabled: config.circuitBreakerEnabled,
+    circuitBreakerFailureThreshold: config.circuitBreakerFailureThreshold,
+    circuitBreakerWindowMs: config.circuitBreakerWindowMs,
+    circuitBreakerOpenMs: config.circuitBreakerOpenMs,
     retryMaxRetries: config.retryMaxRetries,
     retryBaseDelayMs: config.retryBaseDelayMs,
     retryMaxDelayMs: config.retryMaxDelayMs,

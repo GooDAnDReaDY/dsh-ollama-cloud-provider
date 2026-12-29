@@ -1,25 +1,38 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 
 import { bestEffortFailed } from '../best-effort.ts'
-import { readWithIdleTimeout } from './stream-reader.ts'
+import { chunkTimeoutError, readWithIdleTimeout } from './stream-reader.ts'
 
 const MAX_FRAME_BYTES = 1_000_000
 
 /**
  * Yield parsed NDJSON objects from a `/api/chat` stream. Ollama uses one JSON
  * object per line, with no `data:` prefix, and a final `{done:true}` line.
+ * The first event is bounded by the first-chunk deadline; later reads use the
+ * per-chunk idle timeout.
  */
 export async function* ndjsonObjects(
   body: ReadableStream<Uint8Array>,
   idleTimeoutMs: number,
   signal: AbortSignal | undefined,
+  firstChunkTimeoutMs = idleTimeoutMs,
 ): AsyncGenerator<Record<string, unknown>> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let sawEvent = false
+  const firstDeadline = Date.now() + firstChunkTimeoutMs
   try {
     for (;;) {
-      const result = await readWithIdleTimeout(reader, idleTimeoutMs, signal, 'ndjson')
+      const timeoutMs = sawEvent ? idleTimeoutMs : firstDeadline - Date.now()
+      if (!sawEvent && timeoutMs <= 0) throw chunkTimeoutError('first_chunk_timeout', firstChunkTimeoutMs)
+      const result = await readWithIdleTimeout(
+        reader,
+        sawEvent ? idleTimeoutMs : timeoutMs,
+        signal,
+        'ndjson',
+        sawEvent ? 'idle_chunk_timeout' : 'first_chunk_timeout',
+      )
       if (result.done) break
       buffer += decoder.decode(result.value, { stream: true }).replace(/\r\n/g, '\n')
       if (Buffer.byteLength(buffer, 'utf8') > MAX_FRAME_BYTES) {
@@ -39,6 +52,7 @@ export async function* ndjsonObjects(
           continue
         }
         if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          sawEvent = true
           yield parsed as Record<string, unknown>
         }
       }

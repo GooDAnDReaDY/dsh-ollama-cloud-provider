@@ -1,3 +1,20 @@
+## 0.1.48 (2026-12-29)
+
+### Added
+- Split stream timeouts: `firstChunkTimeoutMs` (pre-response first chunk, allows account rotation), `idleChunkTimeoutMs` (mid-stream watchdog with `idle_chunk_timeout` and no retry) and `maxAttemptTimeoutMs`; `attemptTimeoutMs` remains the fallback (#207).
+- Per-account concurrency limiter: `maxConcurrentPerAccount` spreads requests to free accounts, queues a FIFO waiter with `queueTimeoutMs` and AbortSignal handling, and releases slots on every exit path; `inFlight`/`queued` counters are exposed in `/state`, `/health` and `/status` (#205).
+- Upstream circuit breaker (`circuitBreakerEnabled`, failure threshold/window/open settings) with a single half-open probe, exponential open backoff and fail-fast `SERVER` errors; strict RFC 9110 `Retry-After` parsing (seconds and HTTP-date) with cap and ±15% jitter for retries and account cooldowns; breaker state in `/health`/`/status`, reset via `/cooldowns/reset` (#201).
+
+### Fixed
+- `deploy.sh verify/install` works on host-auth-enabled production: `DSH_WEB_COOKIE` or `DSH_WEB_TOKEN` (or the service journal token exchanged for a session cookie), secrets kept out of argv, and host-auth 401 is distinguished from plugin failure (#183).
+- Plugin updater resolves named profiles under `DSH_HOME`, trims empty `DSH_HOME`, and refuses automatic installs when the profile name and explicit directory conflict; regression tests cover `DSH_HOME`, named profile, explicit dir, empty `DSH_HOME` and conflicts (#185).
+- Audit fixes: pre-response retry wait is interruptible by `AbortSignal` and `Retry-After` uses ±15% jitter (#201); non-SSE JSON completion bodies honor `firstChunkTimeoutMs` and cancellation (#207); `deploy.sh` rejects backslash in `DSH_WEB_COOKIE`; project paths and threat model refreshed (#216, #217).
+
+### UI/Settings
+- New collapsible "Timeouts & protection" card in Settings → Ollama Cloud for split timeouts, concurrency limiter and circuit breaker fields; EN/ZH locale keys.
+
+260 tests.
+
 ## 0.1.47 (2026-12-27)
 
 ### Compatibility

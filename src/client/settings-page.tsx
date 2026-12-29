@@ -862,6 +862,29 @@ export function OllamaCloudSettingsPage(props: {
         </div>
       </details>
 
+      <details className="ocl-card">
+        <summary className="ocl-card-title">{t('resilience')}</summary>
+        <p className="ocl-hint">{t('resilienceHint')}</p>
+        <div className="ocl-grid">
+          <Field label={t('firstChunkTimeoutMs')} type="number" value={draft.firstChunkTimeoutMs} onChange={(value) => update({ firstChunkTimeoutMs: value })} />
+          <Field label={t('idleChunkTimeoutMs')} type="number" value={draft.idleChunkTimeoutMs} onChange={(value) => update({ idleChunkTimeoutMs: value })} />
+          <Field label={t('maxAttemptTimeoutMs')} type="number" value={draft.maxAttemptTimeoutMs} onChange={(value) => update({ maxAttemptTimeoutMs: value })} />
+          <Field label={t('maxConcurrentPerAccount')} type="number" value={draft.maxConcurrentPerAccount} onChange={(value) => update({ maxConcurrentPerAccount: value })} />
+          <Field label={t('queueTimeoutMs')} type="number" value={draft.queueTimeoutMs} onChange={(value) => update({ queueTimeoutMs: value })} />
+          <Field label={t('circuitBreakerFailureThreshold')} type="number" value={draft.circuitBreakerFailureThreshold} onChange={(value) => update({ circuitBreakerFailureThreshold: value })} />
+          <Field label={t('circuitBreakerWindowMs')} type="number" value={draft.circuitBreakerWindowMs} onChange={(value) => update({ circuitBreakerWindowMs: value })} />
+          <Field label={t('circuitBreakerOpenMs')} type="number" value={draft.circuitBreakerOpenMs} onChange={(value) => update({ circuitBreakerOpenMs: value })} />
+        </div>
+        <label className="ocl-row">
+          <input
+            type="checkbox"
+            checked={draft.circuitBreakerEnabled}
+            onChange={(event) => update({ circuitBreakerEnabled: event.target.checked })}
+          />
+          <span>{t('circuitBreakerEnabled')}</span>
+        </label>
+      </details>
+
       <details className="ocl-card" open={discoverOpen} onToggle={(event) => setDiscoverOpenOverride(event.currentTarget.open)}>
         <summary className="ocl-card-title">{t('discover')}</summary>
         <p className="ocl-hint">{t('discoverHint')}</p>

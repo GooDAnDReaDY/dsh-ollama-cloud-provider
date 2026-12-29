@@ -63,6 +63,13 @@ type Runtime = {
   readonly profileName: string
   readonly profileDir: string
   readonly cliEntry?: string
+  readonly conflict?: string
+}
+
+export type RuntimeTarget = {
+  readonly profileName: string
+  readonly profileDir: string
+  readonly conflict?: string
 }
 
 type VersionPayload = {
@@ -229,20 +236,73 @@ function profileFromArgv(argv: readonly string[]): { dir: string; name: string }
 const RUNTIME_CACHE_MS = 30_000
 let runtimeCache: { at: number; value: Runtime } | undefined
 
+/**
+ * Resolve which profile directory the updater must hand to the DSH CLI.
+ *
+ * Order: DSH_PROFILE_DIR, an explicit profile path in argv, DSH_HOME/profiles,
+ * then ~/.dsh/profiles. A named profile (DSH_PROFILE_NAME or --profile) selects
+ * that directory under DSH_HOME. When a name and an explicit directory disagree
+ * the target is marked as a conflict so the updater refuses to install.
+ */
+export function resolveRuntimeTarget(options: {
+  env?: Record<string, string | undefined>
+  argv?: readonly string[]
+  home?: string
+} = {}): RuntimeTarget {
+  const env = options.env ?? process.env
+  const argv = options.argv ?? process.argv
+  const baseHome = options.home ?? resolve(homedir(), '.dsh')
+  const fromArgv = profileFromArgv(argv)
+  const envDir = typeof env.DSH_PROFILE_DIR === 'string' && env.DSH_PROFILE_DIR.trim() !== ''
+    ? env.DSH_PROFILE_DIR.trim()
+    : undefined
+  const explicitDir = envDir ?? fromArgv?.dir
+  const envName = typeof env.DSH_PROFILE_NAME === 'string' && env.DSH_PROFILE_NAME.trim() !== ''
+    ? env.DSH_PROFILE_NAME.trim()
+    : undefined
+  const argvName = profileNameFromArgv(argv)
+  const requestedName = envName ?? argvName
+  if (requestedName !== undefined && !validProfileName(requestedName)) {
+    return {
+      profileName: 'web',
+      profileDir: resolve(baseHome, 'profiles', 'web'),
+      conflict: `invalid profile name: ${requestedName}`,
+    }
+  }
+  if (explicitDir !== undefined) {
+    const profileDir = resolve(explicitDir)
+    const dirName = basename(profileDir)
+    const candidateName = requestedName ?? fromArgv?.name ?? (validProfileName(dirName) ? dirName : 'web')
+    if (!validProfileName(candidateName)) {
+      return { profileName: 'web', profileDir, conflict: `invalid profile name: ${candidateName}` }
+    }
+    if (requestedName !== undefined && dirName !== requestedName) {
+      return {
+        profileName: candidateName,
+        profileDir,
+        conflict: `profile name ${requestedName} does not match profile directory ${dirName}`,
+      }
+    }
+    return { profileName: candidateName, profileDir }
+  }
+  const home = typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim() !== '' ? env.DSH_HOME.trim() : baseHome
+  const candidateName = requestedName ?? fromArgv?.name
+  const profileName = validProfileName(candidateName ?? '') ? candidateName! : 'web'
+  return { profileName, profileDir: resolve(home, 'profiles', profileName) }
+}
+
 function runtime(): Runtime {
   if (runtimeCache !== undefined && Date.now() - runtimeCache.at < RUNTIME_CACHE_MS) {
     return runtimeCache.value
   }
-  const fromArgv = profileFromArgv(process.argv)
-  const profileDir = resolve(process.env.DSH_PROFILE_DIR
-    ?? fromArgv?.dir
-    ?? resolve(process.env.DSH_HOME || resolve(homedir(), '.dsh'), 'profiles', 'web'))
-  const selected = process.env.DSH_PROFILE_NAME ?? profileNameFromArgv(process.argv) ?? fromArgv?.name
-  const profileName = validProfileName(selected)
-    ? selected
-    : validProfileName(basename(profileDir)) ? basename(profileDir) : 'web'
-  const cliEntry = findDshCliEntry()
-  const value: Runtime = cliEntry === undefined ? { profileName, profileDir } : { profileName, profileDir, cliEntry }
+  const target = resolveRuntimeTarget()
+  const cliEntry = target.conflict === undefined ? findDshCliEntry() : undefined
+  const value: Runtime = {
+    profileName: target.profileName,
+    profileDir: target.profileDir,
+    ...(target.conflict === undefined ? {} : { conflict: target.conflict }),
+    ...(cliEntry === undefined ? {} : { cliEntry }),
+  }
   runtimeCache = { at: Date.now(), value }
   return value
 }
@@ -322,11 +382,12 @@ async function status(options: PluginUpdaterOptions, target: Runtime): Promise<V
     latestCheckFailed: latest === undefined,
     updateAvailable: latest !== undefined && isNewerVersion(current, latest),
     profileName: target.profileName,
-    canAutoUpdate: target.cliEntry !== undefined,
+    canAutoUpdate: target.cliEntry !== undefined && target.conflict === undefined,
   }
 }
 
 async function installExact(target: Runtime, packageSpec: string, options: PluginUpdaterOptions): Promise<void> {
+  if (target.conflict !== undefined) throw new Error(`Automatic update is disabled: ${target.conflict}.`)
   if (target.cliEntry === undefined) throw new Error('Automatic update is unavailable in this runtime.')
   await new Promise<void>((resolvePromise, reject) => {
     const child = spawn(process.execPath, [

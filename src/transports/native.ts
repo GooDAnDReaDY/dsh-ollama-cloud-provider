@@ -69,6 +69,7 @@ export async function* parseNativeStream(
   response: Response,
   idleTimeoutMs: number,
   signal: AbortSignal | undefined,
+  firstChunkTimeoutMs = idleTimeoutMs,
 ): AsyncIterable<StreamChunk> {
   if (response.body === null) {
     throw new LlmError('Ollama Cloud returned an empty response body', 'EMPTY_RESPONSE')
@@ -83,7 +84,7 @@ export async function* parseNativeStream(
   let sawContent = false
   let doneReason = 'stop'
 
-  for await (const raw of ndjsonObjects(response.body, idleTimeoutMs, signal)) {
+  for await (const raw of ndjsonObjects(response.body, idleTimeoutMs, signal, firstChunkTimeoutMs)) {
     const chunk = raw as NativeChunk
     const streamError = classifyStreamError(chunk)
     if (streamError !== undefined) throw streamError

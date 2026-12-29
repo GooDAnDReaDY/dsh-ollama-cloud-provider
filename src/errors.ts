@@ -1,6 +1,7 @@
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 
 import { redactText } from './sanitize.ts'
+import { parseRetryAfter } from './retry.ts'
 
 interface ProviderErrorBody {
   message?: string
@@ -31,12 +32,7 @@ function parseErrorBody(text: string): ProviderErrorBody {
 }
 
 function retryAfterMs(headers: Headers): number | undefined {
-  const raw = headers.get('retry-after')
-  if (raw === null || raw.trim() === '') return undefined
-  const seconds = Number(raw)
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.trunc(seconds * 1000)
-  const at = Date.parse(raw)
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined
+  return parseRetryAfter(headers.get('retry-after'))
 }
 
 function isQuotaText(detail: string): boolean {
@@ -73,7 +69,7 @@ export function classifyResponseError(status: number, text: string, headers: Hea
   const message = redactText(body.message ?? (text.trim() === '' ? `HTTP ${status}` : text.trim().slice(0, 500)))
   const detail = `${body.type ?? ''} ${message}`.toLowerCase()
   const retry = retryAfterMs(headers)
-  const options = { status, ...(retry === undefined ? {} : { providerRetryAfterMs: retry }) }
+  const options = { status, ...(retry === undefined || retry <= 0 ? {} : { providerRetryAfterMs: retry }) }
   const quota = isQuotaText(detail)
 
   if (status === 402 || (quota && status !== 401)) {

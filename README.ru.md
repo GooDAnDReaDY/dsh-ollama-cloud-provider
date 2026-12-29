@@ -82,6 +82,9 @@ graph LR
 - **Баланс и аналитика расхода**: интеграция с официальными облачными эндпоинтами `/api/balance` и `/api/usage` — включённые и купленные кредиты, расход за 24 часа / 7 дней / 30 дней, а также группировка по моделям.
 - **Пул аккаунтов с авто-ротацией до первого токена**: при получении 401, 403, 429 или ответа об исчерпании квоты ключ переводится в cooldown, а запрос автоматически перенаправляется на следующий доступный аккаунт. Состояния cooldown сохраняются между перезапусками по SHA-256 fingerprint.
 - **Sticky sessions**: закрепление одного аккаунта за конкретным диалогом, плюс гибкие правила `модель ➔ аккаунт` по glob-паттернам.
+- **Раздельные таймауты стрима**: `firstChunkTimeoutMs` ограничивает ожидание первого события и допускает ротацию аккаунта; `idleChunkTimeoutMs` прерывает зависший стрим после старта без повтора; `maxAttemptTimeoutMs` задаёт общий бюджет попытки.
+- **Ограничитель параллельности на аккаунт**: `maxConcurrentPerAccount` распределяет параллельные запросы по свободным аккаунтам, ставит лишние в FIFO-очередь с отменой и отдаёт счётчики `inFlight`/`queued` в `/state` и `/status`.
+- **Circuit Breaker upstream**: открывается после серии 502/503/504/network/timeout, пропускает одну half-open пробу и быстро отклоняет запросы с подсказкой повтора; строгий `Retry-After` (секунды или HTTP-date) управляет ретраями и cooldown с cap и jitter ±15%.
 - **Оценка стоимости**: тарификация по официальному прайс-листу Ollama Cloud, включая ночные скидки (off-peak rates) и возможность ручного переопределения цен на модель.
 - **Интерфейс в браузере (Web UI)**:
   - **Настройки → Ollama Cloud**: управление ключами, отображение баланса, пул аккаунтов, правила маршрутизации, allowlist моделей, выбор транспорта.
@@ -89,7 +92,7 @@ graph LR
   - **Центральная панель квот**: окна расходов, разбивка по моделям, трейс маршрутизации, аналитика токенов и интерактивный heatmap запросов.
 - **Команда `/ollama`**: статус провайдера, квоты, баланс, список аккаунтов, моделей, правил и запуск тестового запроса `test [model]`.
 - **Интеграция с терминалом (TUI)**: специальная секция настроек в терминальном режиме.
-- **One-Click обновление плагина**: прямая проверка npm registry и кнопка обновления в Web UI.
+- **One-Click обновление плагина**: проверка npm registry и кнопка обновления в Web UI; профиль определяется через `DSH_PROFILE_DIR`, `DSH_HOME` или `~/.dsh`, при конфликте имени и каталога установка отклоняется.
 
 ## Requirements / Требования
 
@@ -102,9 +105,9 @@ graph LR
 Установите опубликованный пакет из registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.45
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.48
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.45
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
 ```
 
 После установки перезапустите dsh (или DSH Desktop) и выберите **Ollama Cloud** в списке моделей.
@@ -164,7 +167,16 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.45
 | `modelTransports` | `{}` |
 | `requestTimeoutMs` | `300000` |
 | `streamIdleTimeoutMs` | `300000` |
+| `firstChunkTimeoutMs` | `attemptTimeoutMs` или `streamIdleTimeoutMs` |
+| `idleChunkTimeoutMs` | `streamIdleTimeoutMs` |
 | `attemptTimeoutMs` | `0` (выключен) |
+| `maxAttemptTimeoutMs` | `attemptTimeoutMs` |
+| `maxConcurrentPerAccount` | `0` (выключен) |
+| `queueTimeoutMs` | `15000` |
+| `circuitBreakerEnabled` | `true` |
+| `circuitBreakerFailureThreshold` | `5` |
+| `circuitBreakerWindowMs` | `60000` |
+| `circuitBreakerOpenMs` | `30000` |
 | `retryMaxRetries` | `0` |
 | `retryBaseDelayMs` | `250` |
 | `retryMaxDelayMs` | `2000` |
@@ -237,6 +249,7 @@ modelAccountRules:
 - **Manual catalog entries**: добавление моделей, которых нет в каталоге.
 - **Generation defaults**: параметры сэмплинга и лимиты вывода.
 - **Connection**: базовые адреса, таймауты, лимиты токенов, переопределение контекста.
+- **Timeouts & protection**: раздельные таймауты первого чанка/простоя/бюджета, лимит параллельности с таймаутом очереди и настройки Circuit Breaker.
 - **Discover**: проверка несохранённого эндпоинта одноразовым ключом.
 - **Sidebar**: показ карточки квоты и метка плана.
 - **Plugin update**: проверка обновлений и кнопка **Update now**.

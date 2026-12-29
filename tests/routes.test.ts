@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 
+import { OllamaCloudAdapter } from '../src/adapter.ts'
 import { resolveConfig } from '../src/config.ts'
 import { applyRoutes, localVerificationOrigin } from '../src/routes.ts'
 
@@ -276,7 +280,7 @@ test('write routes require a same-origin source and a loopback socket', async ()
     { name: 'non-POST', req: { method: 'GET' }, status: 405 },
     {
       name: 'non-loopback Host',
-      req: { headers: { host: '192.168.1.50:3080', origin: 'http://192.168.1.50:3080', 'content-type': 'text/plain' } },
+      req: { headers: { host: '198.51.100.50:3080', origin: 'http://198.51.100.50:3080', 'content-type': 'text/plain' } },
       status: 403,
     },
     {
@@ -288,7 +292,7 @@ test('write routes require a same-origin source and a loopback socket', async ()
       name: 'non-loopback socket',
       req: {
         headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'content-type': 'text/plain' },
-        socket: { remoteAddress: '192.168.1.50' },
+        socket: { remoteAddress: '198.51.100.50' },
       },
       status: 403,
     },
@@ -374,7 +378,7 @@ test('write routes require a same-origin source and a loopback socket', async ()
           cookie: 'dsh-auth-abc=v1.token',
           'content-type': 'text/plain',
         },
-        socket: { remoteAddress: '192.168.1.50' },
+        socket: { remoteAddress: '198.51.100.50' },
       },
       status: 403,
     },
@@ -403,7 +407,7 @@ test('write routes require a same-origin source and a loopback socket', async ()
       name: 'DSH Desktop 0.3 session does not bypass a non-loopback socket',
       req: {
         headers: { host: '127.0.0.1:3080', cookie: 'dsh-desktop-session=valid-desktop', 'content-type': 'text/plain' },
-        socket: { remoteAddress: '192.168.1.50' },
+        socket: { remoteAddress: '198.51.100.50' },
       },
       status: 403,
     },
@@ -599,6 +603,86 @@ test('cooldowns reset route invokes clearCooldowns and returns 200', async () =>
   assert.equal(res.statusCode, 200)
   assert.deepEqual(JSON.parse(res.body()), { ok: true })
   assert.equal(cleared, true)
+})
+
+test('health, status and state expose circuit and concurrency; reset clears the breaker (#201, #205)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ollama-routes-'))
+  const config = resolveConfig({
+    apiKey: 'k',
+    apiBase: 'http://127.0.0.1:1',
+    circuitBreakerFailureThreshold: 5,
+  })
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => ({ key: 'ka', label: 'A', source: 'test' }),
+    fetchImpl: (async () => new Response('{"error":"down"}', { status: 503 })) as typeof fetch,
+    recordRequest: () => {},
+    cooldownPath: join(dir, 'cooldowns.json'),
+    stickyPath: join(dir, 'sticky.json'),
+  })
+  for (let index = 0; index < 5; index += 1) {
+    await assert.rejects(async () => {
+      for await (const _chunk of adapter.stream({
+        provider: 'ollama-cloud',
+        model: 'gpt-oss:120b',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }] }],
+      })) {
+        // exhaust the attempts
+      }
+    })
+  }
+  assert.equal(adapter.circuitState().state, 'open')
+
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter,
+    pool: { resolveAll: async () => [{ key: 'ka', label: 'A', source: 'test' }] } as never,
+    usage: { read: async () => null, usage: async () => null, clear: () => {} } as never,
+    verifyHost: async () => true,
+  } as never)
+
+  const health = fakeRes()
+  await routes.get('/dsh-ollama/health')!({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, health)
+  assert.equal(health.statusCode, 200)
+  const healthBody = JSON.parse(health.body()) as { circuit?: { state?: string } }
+  assert.equal(healthBody.circuit?.state, 'open')
+
+  const status = fakeRes()
+  await routes.get('/dsh-ollama/status')!({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, status)
+  assert.equal(status.statusCode, 200)
+  const statusBody = JSON.parse(status.body()) as {
+    circuit?: { state?: string }
+    concurrency?: Array<{ label: string; inFlight: number; queued: number }>
+  }
+  assert.equal(statusBody.circuit?.state, 'open')
+  assert.deepEqual(statusBody.concurrency, [{ label: 'A', inFlight: 0, queued: 0 }])
+
+  const state = fakeRes()
+  await routes.get('/dsh-ollama/state')!({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, state)
+  assert.equal(state.statusCode, 200)
+  const stateBody = JSON.parse(state.body()) as {
+    circuit?: { state?: string }
+    accounts: Array<{ inFlight?: number; queued?: number }>
+  }
+  assert.equal(stateBody.circuit?.state, 'open')
+  assert.equal(typeof stateBody.accounts[0]?.inFlight, 'number')
+  assert.equal(typeof stateBody.accounts[0]?.queued, 'number')
+
+  const reset = fakeRes()
+  await routes.get('/dsh-ollama/cooldowns/reset')!(postJson({}), reset)
+  assert.equal(reset.statusCode, 200)
+  assert.equal(adapter.circuitState().state, 'closed')
 })
 
 test('config route rejects endpoint URLs that can leak the key (#136)', async () => {

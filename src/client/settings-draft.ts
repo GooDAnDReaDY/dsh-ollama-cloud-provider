@@ -38,7 +38,16 @@ export interface Draft {
   transport: TransportId
   requestTimeoutMs: string
   streamIdleTimeoutMs: string
+  firstChunkTimeoutMs: string
+  idleChunkTimeoutMs: string
   attemptTimeoutMs: string
+  maxAttemptTimeoutMs: string
+  maxConcurrentPerAccount: string
+  queueTimeoutMs: string
+  circuitBreakerEnabled: boolean
+  circuitBreakerFailureThreshold: string
+  circuitBreakerWindowMs: string
+  circuitBreakerOpenMs: string
   retryMaxRetries: string
   retryBaseDelayMs: string
   retryMaxDelayMs: string
@@ -106,7 +115,16 @@ export function draftOf(state: HostState): Draft {
     transport: state.config.transport,
     requestTimeoutMs: String(state.config.requestTimeoutMs),
     streamIdleTimeoutMs: String(state.config.streamIdleTimeoutMs),
+    firstChunkTimeoutMs: String(state.config.firstChunkTimeoutMs ?? state.config.streamIdleTimeoutMs ?? 300000),
+    idleChunkTimeoutMs: String(state.config.idleChunkTimeoutMs ?? state.config.streamIdleTimeoutMs ?? 300000),
     attemptTimeoutMs: String(state.config.attemptTimeoutMs ?? 0),
+    maxAttemptTimeoutMs: String(state.config.maxAttemptTimeoutMs ?? state.config.attemptTimeoutMs ?? 0),
+    maxConcurrentPerAccount: String(state.config.maxConcurrentPerAccount ?? 0),
+    queueTimeoutMs: String(state.config.queueTimeoutMs ?? 15000),
+    circuitBreakerEnabled: state.config.circuitBreakerEnabled !== false,
+    circuitBreakerFailureThreshold: String(state.config.circuitBreakerFailureThreshold ?? 5),
+    circuitBreakerWindowMs: String(state.config.circuitBreakerWindowMs ?? 60000),
+    circuitBreakerOpenMs: String(state.config.circuitBreakerOpenMs ?? 30000),
     retryMaxRetries: String(state.config.retryMaxRetries ?? 0),
     retryBaseDelayMs: String(state.config.retryBaseDelayMs ?? 250),
     retryMaxDelayMs: String(state.config.retryMaxDelayMs ?? 2000),
@@ -253,7 +271,16 @@ export function draftPatch(draft: Draft): DraftPatch {
     transport: draft.transport,
     requestTimeoutMs: field('requestTimeoutMs', () => numberOrNull(draft.requestTimeoutMs, 'requestTimeoutMs')),
     streamIdleTimeoutMs: field('streamIdleTimeoutMs', () => numberOrNull(draft.streamIdleTimeoutMs, 'streamIdleTimeoutMs')),
+    firstChunkTimeoutMs: field('firstChunkTimeoutMs', () => boundedNumber(draft.firstChunkTimeoutMs, 1, 2_147_483_647, true, 'firstChunkTimeoutMs')),
+    idleChunkTimeoutMs: field('idleChunkTimeoutMs', () => boundedNumber(draft.idleChunkTimeoutMs, 1, 2_147_483_647, true, 'idleChunkTimeoutMs')),
     attemptTimeoutMs: field('attemptTimeoutMs', () => boundedNumber(draft.attemptTimeoutMs, 0, 3_600_000, true, 'attemptTimeoutMs')),
+    maxAttemptTimeoutMs: field('maxAttemptTimeoutMs', () => boundedNumber(draft.maxAttemptTimeoutMs, 0, 3_600_000, true, 'maxAttemptTimeoutMs')),
+    maxConcurrentPerAccount: field('maxConcurrentPerAccount', () => boundedNumber(draft.maxConcurrentPerAccount, 0, 64, true, 'maxConcurrentPerAccount')),
+    queueTimeoutMs: field('queueTimeoutMs', () => boundedNumber(draft.queueTimeoutMs, 1, 600_000, true, 'queueTimeoutMs')),
+    circuitBreakerEnabled: draft.circuitBreakerEnabled,
+    circuitBreakerFailureThreshold: field('circuitBreakerFailureThreshold', () => boundedNumber(draft.circuitBreakerFailureThreshold, 1, 100, true, 'circuitBreakerFailureThreshold')),
+    circuitBreakerWindowMs: field('circuitBreakerWindowMs', () => boundedNumber(draft.circuitBreakerWindowMs, 1_000, 600_000, true, 'circuitBreakerWindowMs')),
+    circuitBreakerOpenMs: field('circuitBreakerOpenMs', () => boundedNumber(draft.circuitBreakerOpenMs, 1_000, 600_000, true, 'circuitBreakerOpenMs')),
     retryMaxRetries: field('retryMaxRetries', () => boundedNumber(draft.retryMaxRetries, 0, 10, true, 'retryMaxRetries')),
     retryBaseDelayMs: field('retryBaseDelayMs', () => boundedNumber(draft.retryBaseDelayMs, 0, 60_000, true, 'retryBaseDelayMs')),
     retryMaxDelayMs: field('retryMaxDelayMs', () => boundedNumber(draft.retryMaxDelayMs, 0, 120_000, true, 'retryMaxDelayMs')),

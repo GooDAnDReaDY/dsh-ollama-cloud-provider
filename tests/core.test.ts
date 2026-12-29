@@ -547,3 +547,53 @@ test('per-field price overrides win in peak and off-peak estimates', () => {
   })
   assert.equal(overriddenOutput.usd, 999)
 })
+
+test('split timeouts clamp invalid values and keep attemptTimeoutMs fallback (#207)', () => {
+  const defaults = resolveConfig({ apiKey: 'k' })
+  assert.equal(defaults.firstChunkTimeoutMs, 300_000)
+  assert.equal(defaults.idleChunkTimeoutMs, 300_000)
+  assert.equal(defaults.maxAttemptTimeoutMs, 0)
+  assert.equal(defaults.maxConcurrentPerAccount, 0)
+  assert.equal(defaults.queueTimeoutMs, 15_000)
+  assert.equal(defaults.circuitBreakerEnabled, true)
+  assert.equal(defaults.circuitBreakerFailureThreshold, 5)
+
+  const fallback = resolveConfig({ apiKey: 'k', attemptTimeoutMs: 1_234 })
+  assert.equal(fallback.maxAttemptTimeoutMs, 1_234)
+  assert.equal(fallback.firstChunkTimeoutMs, 1_234)
+  assert.equal(fallback.idleChunkTimeoutMs, 300_000)
+
+  const clamped = resolveConfig({
+    apiKey: 'k',
+    firstChunkTimeoutMs: 0,
+    idleChunkTimeoutMs: -5,
+    maxAttemptTimeoutMs: -1,
+    maxConcurrentPerAccount: -1,
+    queueTimeoutMs: 0,
+    circuitBreakerFailureThreshold: 0,
+    circuitBreakerWindowMs: 0,
+    circuitBreakerOpenMs: 0,
+  })
+  assert.equal(clamped.firstChunkTimeoutMs, 300_000)
+  assert.equal(clamped.idleChunkTimeoutMs, 300_000)
+  assert.equal(clamped.maxAttemptTimeoutMs, 0)
+  assert.equal(clamped.maxConcurrentPerAccount, 0)
+  assert.equal(clamped.queueTimeoutMs, 15_000)
+  assert.equal(clamped.circuitBreakerFailureThreshold, 5)
+  assert.equal(clamped.circuitBreakerWindowMs, 60_000)
+  assert.equal(clamped.circuitBreakerOpenMs, 30_000)
+
+  const explicit = resolveConfig({
+    apiKey: 'k',
+    firstChunkTimeoutMs: 1_500,
+    idleChunkTimeoutMs: 2_500,
+    maxAttemptTimeoutMs: 9_000,
+    maxConcurrentPerAccount: 3,
+    queueTimeoutMs: 4_000,
+  })
+  assert.equal(explicit.firstChunkTimeoutMs, 1_500)
+  assert.equal(explicit.idleChunkTimeoutMs, 2_500)
+  assert.equal(explicit.maxAttemptTimeoutMs, 9_000)
+  assert.equal(explicit.maxConcurrentPerAccount, 3)
+  assert.equal(explicit.queueTimeoutMs, 4_000)
+})

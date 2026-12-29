@@ -83,8 +83,26 @@ export interface Config {
   requestTimeoutMs?: number
   /** Milliseconds a stream may stall; defaults to 300s. */
   streamIdleTimeoutMs?: number
+  /** Wait for the first stream chunk; falls back to attemptTimeoutMs/streamIdleTimeoutMs. */
+  firstChunkTimeoutMs?: number
+  /** Max pause between stream chunks; falls back to streamIdleTimeoutMs. */
+  idleChunkTimeoutMs?: number
   /** Whole-attempt budget; 0 disables the independent budget. */
   attemptTimeoutMs?: number
+  /** Whole-attempt budget cap; falls back to attemptTimeoutMs. */
+  maxAttemptTimeoutMs?: number
+  /** In-flight requests allowed per account; 0 disables the limiter. */
+  maxConcurrentPerAccount?: number
+  /** How long a request may wait for a free account slot; defaults to 15s. */
+  queueTimeoutMs?: number
+  /** Enable the upstream circuit breaker. */
+  circuitBreakerEnabled?: boolean
+  /** Consecutive upstream failures before the breaker opens. */
+  circuitBreakerFailureThreshold?: number
+  /** Window in milliseconds for counting consecutive failures. */
+  circuitBreakerWindowMs?: number
+  /** Initial open duration in milliseconds before a half-open probe. */
+  circuitBreakerOpenMs?: number
   /** Pre-response retry count; 0 disables internal retries. */
   retryMaxRetries?: number
   retryBaseDelayMs?: number
@@ -160,7 +178,16 @@ export const Config: z<Config> = z.object({
   modelTransports: markVolatile(z.dict(z.union(['native', 'openai-chat'])).default({})),
   requestTimeoutMs: markVolatile(z.number().min(1).max(2_147_483_647).default(300_000)),
   streamIdleTimeoutMs: markVolatile(z.number().min(1).max(2_147_483_647).default(300_000)),
+  firstChunkTimeoutMs: markVolatile(z.number().min(1).max(2_147_483_647)),
+  idleChunkTimeoutMs: markVolatile(z.number().min(1).max(2_147_483_647)),
   attemptTimeoutMs: markVolatile(z.number().min(0).max(3_600_000).step(1).default(0)),
+  maxAttemptTimeoutMs: markVolatile(z.number().min(0).max(3_600_000).step(1)),
+  maxConcurrentPerAccount: markVolatile(z.number().min(0).max(64).step(1).default(0)),
+  queueTimeoutMs: markVolatile(z.number().min(1).max(600_000).step(1).default(15_000)),
+  circuitBreakerEnabled: markVolatile(z.boolean().default(true)),
+  circuitBreakerFailureThreshold: markVolatile(z.number().min(1).max(100).step(1).default(5)),
+  circuitBreakerWindowMs: markVolatile(z.number().min(1_000).max(600_000).step(1).default(60_000)),
+  circuitBreakerOpenMs: markVolatile(z.number().min(1_000).max(600_000).step(1).default(30_000)),
   retryMaxRetries: markVolatile(z.number().min(0).max(10).step(1).default(0)),
   retryBaseDelayMs: markVolatile(z.number().min(0).max(60_000).step(1).default(250)),
   retryMaxDelayMs: markVolatile(z.number().min(0).max(120_000).step(1).default(2000)),
@@ -237,7 +264,16 @@ export interface ResolvedConfig {
   modelTransports: Readonly<Record<string, TransportId>>
   requestTimeoutMs: number
   streamIdleTimeoutMs: number
+  firstChunkTimeoutMs: number
+  idleChunkTimeoutMs: number
   attemptTimeoutMs: number
+  maxAttemptTimeoutMs: number
+  maxConcurrentPerAccount: number
+  queueTimeoutMs: number
+  circuitBreakerEnabled: boolean
+  circuitBreakerFailureThreshold: number
+  circuitBreakerWindowMs: number
+  circuitBreakerOpenMs: number
   retryMaxRetries: number
   retryBaseDelayMs: number
   retryMaxDelayMs: number
@@ -466,6 +502,25 @@ export function resolveConfig(config: Config): ResolvedConfig {
   const repeatLastN = integerInRange(config.repeatLastN, -1, 1_000_000)
   const numCtx = integerInRange(config.numCtx, 1, 10_000_000)
   const stop = nonEmptyStrings(config.stop)
+  const requestTimeoutMs = positiveInt(config.requestTimeoutMs, 300_000)
+  const streamIdleTimeoutMs = positiveInt(config.streamIdleTimeoutMs, 300_000)
+  const attemptTimeoutMs = typeof config.attemptTimeoutMs === 'number'
+    && Number.isInteger(config.attemptTimeoutMs)
+    && config.attemptTimeoutMs >= 0
+    && config.attemptTimeoutMs <= 3_600_000
+    ? config.attemptTimeoutMs
+    : 0
+  const firstChunkTimeoutMs = positiveInt(
+    config.firstChunkTimeoutMs,
+    attemptTimeoutMs > 0 ? attemptTimeoutMs : streamIdleTimeoutMs,
+  )
+  const idleChunkTimeoutMs = positiveInt(config.idleChunkTimeoutMs, streamIdleTimeoutMs)
+  const maxAttemptTimeoutMs = typeof config.maxAttemptTimeoutMs === 'number'
+    && Number.isInteger(config.maxAttemptTimeoutMs)
+    && config.maxAttemptTimeoutMs >= 0
+    && config.maxAttemptTimeoutMs <= 3_600_000
+    ? config.maxAttemptTimeoutMs
+    : attemptTimeoutMs
   return {
     apiKeyEnv: typeof config.apiKeyEnv === 'string' && config.apiKeyEnv.trim() !== ''
       ? config.apiKeyEnv.trim()
@@ -477,14 +532,23 @@ export function resolveConfig(config: Config): ResolvedConfig {
     balanceUrl: endpointOr(config.balanceUrl, 'balanceUrl', DEFAULT_BALANCE_URL),
     transport: config.transport === 'openai-chat' ? 'openai-chat' : 'native',
     modelTransports: transportRecord(config.modelTransports),
-    requestTimeoutMs: positiveInt(config.requestTimeoutMs, 300_000),
-    streamIdleTimeoutMs: positiveInt(config.streamIdleTimeoutMs, 300_000),
-    attemptTimeoutMs: typeof config.attemptTimeoutMs === 'number'
-      && Number.isInteger(config.attemptTimeoutMs)
-      && config.attemptTimeoutMs >= 0
-      && config.attemptTimeoutMs <= 3_600_000
-      ? config.attemptTimeoutMs
+    requestTimeoutMs,
+    streamIdleTimeoutMs,
+    firstChunkTimeoutMs,
+    idleChunkTimeoutMs,
+    attemptTimeoutMs,
+    maxAttemptTimeoutMs,
+    maxConcurrentPerAccount: typeof config.maxConcurrentPerAccount === 'number'
+      && Number.isInteger(config.maxConcurrentPerAccount)
+      && config.maxConcurrentPerAccount >= 0
+      && config.maxConcurrentPerAccount <= 64
+      ? config.maxConcurrentPerAccount
       : 0,
+    queueTimeoutMs: positiveInt(config.queueTimeoutMs, 15_000),
+    circuitBreakerEnabled: config.circuitBreakerEnabled !== false,
+    circuitBreakerFailureThreshold: positiveInt(config.circuitBreakerFailureThreshold, 5),
+    circuitBreakerWindowMs: positiveInt(config.circuitBreakerWindowMs, 60_000),
+    circuitBreakerOpenMs: positiveInt(config.circuitBreakerOpenMs, 30_000),
     retryMaxRetries: typeof config.retryMaxRetries === 'number'
       && Number.isInteger(config.retryMaxRetries)
       && config.retryMaxRetries >= 0

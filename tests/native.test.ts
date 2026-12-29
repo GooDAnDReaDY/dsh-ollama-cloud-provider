@@ -231,6 +231,20 @@ test('rejects an empty stream', async () => {
   await assert.rejects(collect([]), /empty stream/i)
 })
 
+test('first chunk timeout rejects a silent stream before any event (#207)', async () => {
+  let cancelled = false
+  const body = new ReadableStream<Uint8Array>({
+    start() {},
+    cancel() { cancelled = true },
+  })
+  await rejectsWithin(async () => {
+    for await (const _ of parseNativeStream(new Response(body), 1_000, undefined, 20)) {
+      // Wait for the first-chunk timer.
+    }
+  }, /first_chunk_timeout after 20ms/)
+  assert.equal(await waitUntil(() => cancelled), true, 'the first-chunk timeout must cancel the reader')
+})
+
 test('rejects EOF before done:true after text', async () => {
   await assert.rejects(
     collect(['{"message":{"content":"partial"}}']),

@@ -22,6 +22,8 @@ import {
 import { matchModelAccount, orderKeysForModel } from './account-rules.ts'
 import { bestEffortFailed } from './best-effort.ts'
 import { createAttemptBudget } from './attempt.ts'
+import { CircuitBreaker, type CircuitSnapshot } from './circuit-breaker.ts'
+import { AccountConcurrencyLimiter, type ConcurrencyCounters } from './concurrency.ts'
 import {
   describeModel,
   effectiveMaxTokens,
@@ -36,7 +38,7 @@ import { classifyResponseError } from './errors.ts'
 import { effectiveNumCtx } from './context-override.ts'
 import { hasImages, resolveImages, type ImageMap } from './images.ts'
 import { buildChatBody, buildNativeBody } from './messages.ts'
-import { isRetryableStatus, retryDelay, retryPolicy } from './retry.ts'
+import { applyRetryAfterJitter, isRetryableStatus, retryAfterDelay, retryDelay, retryPolicy } from './retry.ts'
 import { redactText } from './sanitize.ts'
 import { PROVIDER } from './provider-ids.ts'
 import { recordRequest as defaultRecordRequest, type RequestOutcome } from './request-log.ts'
@@ -79,6 +81,24 @@ export interface OllamaCloudAdapterDeps {
   readonly stickyPath?: string
   /** Receives a one-time warning when the provider tool limit drops tools. */
   readonly warn?: (message: string) => void
+  /** Test seam for the circuit breaker clock. */
+  readonly now?: () => number
+}
+
+type BreakerOutcome = 'success' | 'upstream' | 'ignored'
+
+interface BreakerRunState {
+  outcome: BreakerOutcome | undefined
+}
+
+const RETRY_AFTER_CAP_MS = 5 * 60_000
+
+function failureCode(error: LlmError): string {
+  if (error.code === 'TIMEOUT') {
+    if (error.message.includes('first_chunk_timeout')) return 'first_chunk_timeout'
+    if (error.message.includes('idle_chunk_timeout')) return 'idle_chunk_timeout'
+  }
+  return error.code
 }
 
 function storagePath(file: string): string {
@@ -122,6 +142,9 @@ export class OllamaCloudAdapter extends LlmAdapter {
     at: number
   }>()
   private readonly routing: RoutingTraceEntry[] = []
+  private readonly limiter = new AccountConcurrencyLimiter()
+  private readonly breaker: CircuitBreaker
+  private readonly now: () => number
   private warnedTools = false
 
   constructor(private readonly deps: OllamaCloudAdapterDeps) {
@@ -129,8 +152,27 @@ export class OllamaCloudAdapter extends LlmAdapter {
     this.fetchImpl = deps.fetchImpl ?? fetch
     this.cooldownPath = deps.cooldownPath ?? storagePath('cooldowns.json')
     this.stickyPath = deps.stickyPath ?? storagePath('sticky.json')
+    this.now = deps.now ?? Date.now
+    const initial = deps.config()
+    this.breaker = new CircuitBreaker({
+      enabled: initial.circuitBreakerEnabled,
+      failureThreshold: initial.circuitBreakerFailureThreshold,
+      failureWindowMs: initial.circuitBreakerWindowMs,
+      openDurationMs: initial.circuitBreakerOpenMs,
+      now: this.now,
+    })
     this.loadCooldowns()
     this.loadSticky()
+  }
+
+  /** Current upstream circuit-breaker state for health/status surfaces. */
+  circuitState(): CircuitSnapshot {
+    return this.breaker.snapshot()
+  }
+
+  /** In-flight and queued request counts for one resolved key. */
+  concurrencyCounters(key: string): ConcurrencyCounters {
+    return this.limiter.counters(this.keyId(key))
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -213,240 +255,299 @@ export class OllamaCloudAdapter extends LlmAdapter {
   }
 
   private async *run(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const config = this.deps.config()
     const record = this.deps.recordRequest
       ?? ((provider: string, model: string, purpose?: string, account?: string, reason?: string, outcome?: RequestOutcome) =>
         defaultRecordRequest(provider, model, outcome?.at ?? Date.now(), purpose, account, reason, outcome))
-    const config = this.deps.config()
-    const runStartedAt = Date.now()
-    const model = effectiveModel(options.model, config)
-    const rawKeys = orderKeysForModel(
-      this.deps.resolveKeys !== undefined
-        ? await this.deps.resolveKeys(options.provider)
-        : [await this.deps.resolveKey(options.provider)],
-      options.model,
-      config.modelAccountRules,
-    )
-    const rule = matchModelAccount(options.model, config.modelAccountRules)
-    let keys = rawKeys
-    let reason: RoutingReason = rule === undefined ? 'default' : 'rule'
-    if (config.activeAccount !== '') {
-      reason = 'pinned'
-    } else if (config.stickySession && rule === undefined) {
-      const previous = this.sticky.get(options.sessionId === undefined ? '' : String(options.sessionId))
-      if (previous !== undefined) {
-        const preferred = rawKeys.find((entry) => this.keyId(entry.key) === previous.fingerprint)
-        if (preferred !== undefined) {
-          keys = [preferred, ...rawKeys.filter((entry) => entry !== preferred)]
-          reason = 'sticky'
-        }
-      }
-    }
-
-    const availableKeys = keys.filter((entry) => !this.coolingDown(entry.key))
-    const preferredKeys = availableKeys.filter((entry) => !this.modelCoolingDown(entry.key, options.model))
-    keys = preferredKeys.length > 0 ? preferredKeys : availableKeys
-
-    const url = endpointFor(model.transport, config)
-    let images: ImageMap | undefined
-    if (hasImages(options)) {
-      const store = this.deps.resolveAttachments?.()
-      if (store === undefined) {
-        throw new LlmError(
-          'llm-ollama-cloud: image input requires the durable attachment service',
-          'UNSUPPORTED_CONTENT',
-        )
-      }
-      images = await resolveImages(options, store, options.signal)
-    }
-    let bodyOptions: GenerateOptions = options
-    if (options.tools !== undefined) {
-      const limited = limitTools(options.tools) ?? []
-      if (!this.warnedTools) {
-        const warning = toolCapWarning(options.tools, limited)
-        if (warning !== undefined) {
-          this.warnedTools = true
-          this.deps.warn?.(warning)
-        }
-      }
-      bodyOptions = { ...options, tools: limited }
-    }
-    const body = model.transport === 'openai-chat'
-      ? buildChatBody(bodyOptions, model, config, images)
-      : buildNativeBody(bodyOptions, model, config, images, effectiveNumCtx(config, options.sessionId))
-
-    let lastError: LlmError | undefined
-    let lastAccount = 'default'
-    let loggedAny = false
-    for (const [index, entry] of keys.entries()) {
-      if (this.coolingDown(entry.key)) continue
-      lastAccount = entry.label ?? 'default'
-      const attemptReason: RoutingReason = index === 0 ? reason : 'rotation'
-      const attemptStartedAt = Date.now()
-      let started = false
-      let responseFailure = false
-      let firstChunkAt: number | undefined
-      let logged = false
-      const logAttempt = (ok: boolean, errorCode?: string): void => {
-        if (logged) return
-        logged = true
-        loggedAny = true
-        record(options.provider, options.model, options.purpose, entry.label ?? 'default', attemptReason, {
-          at: attemptStartedAt,
-          ok,
-          latencyMs: Math.max(0, Date.now() - attemptStartedAt),
-          ...(firstChunkAt === undefined ? {} : { ttftMs: Math.max(0, firstChunkAt - attemptStartedAt) }),
-          ...(errorCode === undefined ? {} : { error: errorCode }),
-        })
-      }
-      const budget = createAttemptBudget(config.attemptTimeoutMs, options.signal)
-      try {
-        const response = await this.send(url, entry.key, model, body, config, budget.signal)
-        if (!response.ok) {
-          const text = await response.text().catch(() => '')
-          const error = classifyResponseError(response.status, text, response.headers)
-          lastError = error
-          logAttempt(false, error.code)
-          const canRotate = index < keys.length - 1
-          if (this.modelScoped(error)) {
-            this.markModelCooldown(
-              entry.key,
-              options.model,
-              error.code === 'MODEL_UNSUPPORTED' ? 'model-unsupported' : 'model-quota',
-            )
-            responseFailure = true
-            if (canRotate) continue
-            throw error
-          }
-          const retryable = this.isTransient(error) || error.code === 'INVALID_CREDENTIAL'
-          const credentialOrQuota = error.code === 'INVALID_CREDENTIAL'
-            || error.code === 'RATE_LIMIT'
-            || error.code === 'QUOTA'
-          if (retryable) {
-            // A single account must stay usable for the harness retry policy:
-            // cooling it down on a generic 5xx makes the retry fail immediately.
-            if (canRotate || credentialOrQuota) {
-              this.markCooldown(entry.key, response.status, response.headers, error.code)
-            }
-            responseFailure = true
-            if (canRotate) continue
-          }
-          throw error
-        }
-
-        this.rememberSticky(options, entry)
-        this.pushTrace({
-          at: Date.now(),
-          provider: options.provider,
-          model: options.model,
-          account: entry.label ?? 'default',
-          reason: attemptReason,
-          fallback: false,
-          ok: true,
-        })
-        const chunks = model.transport === 'openai-chat'
-          ? parseChatStream(response, config.streamIdleTimeoutMs, budget.signal)
-          : parseNativeStream(response, config.streamIdleTimeoutMs, budget.signal)
-        for await (const chunk of chunks) {
-          if (firstChunkAt === undefined) firstChunkAt = Date.now()
-          started = true
-          yield chunk
-        }
-        logAttempt(true)
-        return
-      } catch (error) {
-        const classified = budget.timedOut
-          ? new LlmError(
-              `Ollama Cloud attempt exceeded ${config.attemptTimeoutMs}ms`,
-              'TIMEOUT',
-              { cause: error },
-            )
-          : error instanceof LlmError
-            ? error
-            : new LlmError(
-                error instanceof Error ? redactText(error.message) : 'Ollama Cloud request failed',
-                'TRANSPORT',
-                { cause: error },
-              )
-        logAttempt(false, classified.code)
-        if (started || options.signal?.aborted === true) throw budget.timedOut ? classified : error
-        lastError = classified
-        const transient = this.isTransient(classified)
-        const canRotate = index < keys.length - 1 && (transient || this.modelScoped(classified))
-        const credentialOrQuota = classified.code === 'INVALID_CREDENTIAL'
-          || classified.code === 'RATE_LIMIT'
-          || classified.code === 'QUOTA'
-        if (this.modelScoped(classified)) {
-          this.markModelCooldown(
-            entry.key,
-            options.model,
-            classified.code === 'MODEL_UNSUPPORTED' ? 'model-unsupported' : 'model-quota',
-          )
-          if (!canRotate) throw classified
-          continue
-        }
-        // With one account, a transport/timeout/server failure must reach the
-        // harness retry policy instead of cooling the only usable key.
-        if (!responseFailure && (canRotate || credentialOrQuota)) {
-          this.markCooldown(entry.key, 0, undefined, classified.code)
-        }
-        if (!canRotate) throw classified
-      } finally {
-        budget.dispose()
-      }
-    }
-
-    const cooldownEntries = rawKeys
-      .map((entry) => this.cooldowns.get(this.keyId(entry.key)))
-      .filter((entry): entry is { until: number; reason: string } => entry !== undefined && entry.until > Date.now())
-
-    let finalError = lastError
-    if (finalError === undefined) {
-      if (cooldownEntries.length > 0) {
-        const minUntil = Math.min(...cooldownEntries.map((e) => e.until))
-        const remainingMinutes = Math.max(1, Math.ceil((minUntil - Date.now()) / 60_000))
-        const reasons = new Set(cooldownEntries.map((e) => e.reason))
-        if (reasons.has('invalid-credential') && reasons.size === 1) {
-          finalError = new LlmError(
-            `llm-ollama-cloud: every configured account is cooling down due to invalid credentials (retry in ${remainingMinutes}m)`,
-            'INVALID_CREDENTIAL',
-          )
-        } else if (reasons.has('quota') && !reasons.has('rate-limit')) {
-          finalError = new LlmError(
-            `llm-ollama-cloud: every configured account is cooling down due to quota limits (retry in ${remainingMinutes}m)`,
-            'QUOTA',
-          )
-        } else {
-          finalError = new LlmError(
-            `llm-ollama-cloud: every configured account is cooling down after provider rejections (retry in ${remainingMinutes}m)`,
-            'RATE_LIMIT',
-          )
-        }
-      } else {
-        finalError = new LlmError(
-          'llm-ollama-cloud: every configured account is cooling down after provider rejections',
-          'RATE_LIMIT',
-        )
-      }
-    }
-    if (!loggedAny) {
-      record(options.provider, options.model, options.purpose, lastAccount, reason, {
+    const runStartedAt = this.now()
+    this.breaker.configure({
+      enabled: config.circuitBreakerEnabled,
+      failureThreshold: config.circuitBreakerFailureThreshold,
+      failureWindowMs: config.circuitBreakerWindowMs,
+      openDurationMs: config.circuitBreakerOpenMs,
+    })
+    if (!this.breaker.allow()) {
+      const snapshot = this.breaker.snapshot()
+      const waitSec = Math.max(1, snapshot.retryAfterSec)
+      const breakerError = new LlmError(
+        `Ollama Cloud upstream circuit breaker is open; retry in ${waitSec}s`,
+        'SERVER',
+        { providerRetryAfterMs: waitSec * 1000 },
+      )
+      record(options.provider, options.model, options.purpose, 'default', 'default', {
         at: runStartedAt,
         ok: false,
         latencyMs: 0,
+        error: 'CIRCUIT_OPEN',
+      })
+      this.pushTrace({
+        at: this.now(),
+        provider: options.provider,
+        model: options.model,
+        account: 'default',
+        reason: 'default',
+        fallback: false,
+        ok: false,
+        error: breakerError.code,
+      })
+      throw breakerError
+    }
+    const breakerState: BreakerRunState = { outcome: undefined }
+    try {
+      const model = effectiveModel(options.model, config)
+      const rawKeys = orderKeysForModel(
+        this.deps.resolveKeys !== undefined
+          ? await this.deps.resolveKeys(options.provider)
+          : [await this.deps.resolveKey(options.provider)],
+        options.model,
+        config.modelAccountRules,
+      )
+      const rule = matchModelAccount(options.model, config.modelAccountRules)
+      let keys = rawKeys
+      let reason: RoutingReason = rule === undefined ? 'default' : 'rule'
+      if (config.activeAccount !== '') {
+        reason = 'pinned'
+      } else if (config.stickySession && rule === undefined) {
+        const previous = this.sticky.get(options.sessionId === undefined ? '' : String(options.sessionId))
+        if (previous !== undefined) {
+          const preferred = rawKeys.find((entry) => this.keyId(entry.key) === previous.fingerprint)
+          if (preferred !== undefined) {
+            keys = [preferred, ...rawKeys.filter((entry) => entry !== preferred)]
+            reason = 'sticky'
+          }
+        }
+      }
+
+      const availableKeys = keys.filter((entry) => !this.coolingDown(entry.key))
+      const preferredKeys = availableKeys.filter((entry) => !this.modelCoolingDown(entry.key, options.model))
+      keys = preferredKeys.length > 0 ? preferredKeys : availableKeys
+
+      const url = endpointFor(model.transport, config)
+      let images: ImageMap | undefined
+      if (hasImages(options)) {
+        const store = this.deps.resolveAttachments?.()
+        if (store === undefined) {
+          throw new LlmError(
+            'llm-ollama-cloud: image input requires the durable attachment service',
+            'UNSUPPORTED_CONTENT',
+          )
+        }
+        images = await resolveImages(options, store, options.signal)
+      }
+      let bodyOptions: GenerateOptions = options
+      if (options.tools !== undefined) {
+        const limited = limitTools(options.tools) ?? []
+        if (!this.warnedTools) {
+          const warning = toolCapWarning(options.tools, limited)
+          if (warning !== undefined) {
+            this.warnedTools = true
+            this.deps.warn?.(warning)
+          }
+        }
+        bodyOptions = { ...options, tools: limited }
+      }
+      const body = model.transport === 'openai-chat'
+        ? buildChatBody(bodyOptions, model, config, images)
+        : buildNativeBody(bodyOptions, model, config, images, effectiveNumCtx(config, options.sessionId))
+
+      let lastError: LlmError | undefined
+      let lastAccount = 'default'
+      let loggedAny = false
+      const tried = new Set<string>()
+      for (;;) {
+        const remaining = keys.filter((entry) =>
+          !tried.has(this.keyId(entry.key)) && !this.coolingDown(entry.key))
+        if (remaining.length === 0) break
+        const lease = await this.limiter.acquire(remaining.map((entry) => this.keyId(entry.key)), {
+          maxPerAccount: config.maxConcurrentPerAccount,
+          queueTimeoutMs: config.queueTimeoutMs,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+        const entry = remaining.find((candidate) => this.keyId(candidate.key) === lease.account)
+        if (entry === undefined) {
+          lease.release()
+          continue
+        }
+        tried.add(lease.account)
+        const attemptReason: RoutingReason = tried.size === 1 ? reason : 'rotation'
+        lastAccount = entry.label ?? 'default'
+        const attemptStartedAt = this.now()
+        let started = false
+        let responseFailure = false
+        let firstChunkAt: number | undefined
+        let logged = false
+        const logAttempt = (ok: boolean, errorCode?: string): void => {
+          if (logged) return
+          logged = true
+          loggedAny = true
+          record(options.provider, options.model, options.purpose, entry.label ?? 'default', attemptReason, {
+            at: attemptStartedAt,
+            ok,
+            latencyMs: Math.max(0, this.now() - attemptStartedAt),
+            ...(firstChunkAt === undefined ? {} : { ttftMs: Math.max(0, firstChunkAt - attemptStartedAt) }),
+            ...(errorCode === undefined ? {} : { error: errorCode }),
+          })
+        }
+        const budget = createAttemptBudget(config.maxAttemptTimeoutMs, options.signal)
+        try {
+          const response = await this.send(url, entry.key, model, body, config, budget.signal)
+          if (!response.ok) {
+            const text = await response.text().catch(() => '')
+            const error = classifyResponseError(response.status, text, response.headers)
+            lastError = error
+            this.noteBreakerFailure(breakerState, error)
+            logAttempt(false, failureCode(error))
+            const canRotate = keys.some((candidate) => !tried.has(this.keyId(candidate.key)))
+            if (this.modelScoped(error)) {
+              this.markModelCooldown(
+                entry.key,
+                options.model,
+                error.code === 'MODEL_UNSUPPORTED' ? 'model-unsupported' : 'model-quota',
+              )
+              responseFailure = true
+              if (canRotate) continue
+              throw error
+            }
+            const retryable = this.isTransient(error) || error.code === 'INVALID_CREDENTIAL'
+            const credentialOrQuota = error.code === 'INVALID_CREDENTIAL'
+              || error.code === 'RATE_LIMIT'
+              || error.code === 'QUOTA'
+            if (retryable) {
+              // A single account must stay usable for the harness retry policy:
+              // cooling it down on a generic 5xx makes the retry fail immediately.
+              if (canRotate || credentialOrQuota) {
+                this.markCooldown(entry.key, error)
+              }
+              responseFailure = true
+              if (canRotate) continue
+            }
+            throw error
+          }
+
+          breakerState.outcome = 'success'
+          this.rememberSticky(options, entry)
+          this.pushTrace({
+            at: this.now(),
+            provider: options.provider,
+            model: options.model,
+            account: entry.label ?? 'default',
+            reason: attemptReason,
+            fallback: false,
+            ok: true,
+          })
+          const chunks = model.transport === 'openai-chat'
+            ? parseChatStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs)
+            : parseNativeStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs)
+          for await (const chunk of chunks) {
+            if (firstChunkAt === undefined) firstChunkAt = this.now()
+            started = true
+            yield chunk
+          }
+          logAttempt(true)
+          return
+        } catch (error) {
+          const classified = budget.timedOut
+            ? new LlmError(
+                `Ollama Cloud attempt exceeded ${config.maxAttemptTimeoutMs}ms`,
+                'TIMEOUT',
+                { cause: error },
+              )
+            : error instanceof LlmError
+              ? error
+              : new LlmError(
+                  error instanceof Error ? redactText(error.message) : 'Ollama Cloud request failed',
+                  'TRANSPORT',
+                  { cause: error },
+                )
+          if (options.signal?.aborted !== true && !budget.callerAborted) {
+            this.noteBreakerFailure(breakerState, classified)
+          }
+          logAttempt(false, failureCode(classified))
+          if (started || options.signal?.aborted === true) throw budget.timedOut ? classified : error
+          lastError = classified
+          const canRotate = keys.some((candidate) => !tried.has(this.keyId(candidate.key)))
+            && (this.isTransient(classified) || this.modelScoped(classified))
+          const credentialOrQuota = classified.code === 'INVALID_CREDENTIAL'
+            || classified.code === 'RATE_LIMIT'
+            || classified.code === 'QUOTA'
+          if (this.modelScoped(classified)) {
+            this.markModelCooldown(
+              entry.key,
+              options.model,
+              classified.code === 'MODEL_UNSUPPORTED' ? 'model-unsupported' : 'model-quota',
+            )
+            if (!canRotate) throw classified
+            continue
+          }
+          // With one account, a transport/timeout/server failure must reach the
+          // harness retry policy instead of cooling the only usable key.
+          if (!responseFailure && (canRotate || credentialOrQuota)) {
+            this.markCooldown(entry.key, classified)
+          }
+          if (!canRotate) throw classified
+        } finally {
+          lease.release()
+          budget.dispose()
+        }
+      }
+
+      const cooldownEntries = rawKeys
+        .map((entry) => this.cooldowns.get(this.keyId(entry.key)))
+        .filter((entry): entry is { until: number; reason: string } => entry !== undefined && entry.until > Date.now())
+
+      let finalError = lastError
+      if (finalError === undefined) {
+        if (cooldownEntries.length > 0) {
+          const minUntil = Math.min(...cooldownEntries.map((e) => e.until))
+          const remainingMinutes = Math.max(1, Math.ceil((minUntil - Date.now()) / 60_000))
+          const reasons = new Set(cooldownEntries.map((e) => e.reason))
+          if (reasons.has('invalid-credential') && reasons.size === 1) {
+            finalError = new LlmError(
+              `llm-ollama-cloud: every configured account is cooling down due to invalid credentials (retry in ${remainingMinutes}m)`,
+              'INVALID_CREDENTIAL',
+            )
+          } else if (reasons.has('quota') && !reasons.has('rate-limit')) {
+            finalError = new LlmError(
+              `llm-ollama-cloud: every configured account is cooling down due to quota limits (retry in ${remainingMinutes}m)`,
+              'QUOTA',
+            )
+          } else {
+            finalError = new LlmError(
+              `llm-ollama-cloud: every configured account is cooling down after provider rejections (retry in ${remainingMinutes}m)`,
+              'RATE_LIMIT',
+            )
+          }
+        } else {
+          finalError = new LlmError(
+            'llm-ollama-cloud: every configured account is cooling down after provider rejections',
+            'RATE_LIMIT',
+          )
+        }
+      }
+      if (!loggedAny) {
+        record(options.provider, options.model, options.purpose, lastAccount, reason, {
+          at: runStartedAt,
+          ok: false,
+          latencyMs: 0,
+          error: finalError.code,
+        })
+      }
+      this.pushTrace({
+        at: this.now(),
+        provider: options.provider,
+        model: options.model,
+        account: lastAccount,
+        reason,
+        fallback: false,
+        ok: false,
         error: finalError.code,
       })
+      throw finalError
+    } finally {
+      if (breakerState.outcome === 'success') this.breaker.onSuccess()
+      else if (breakerState.outcome === 'upstream') this.breaker.onUpstreamFailure()
+      else this.breaker.onIgnored()
     }
-    this.pushTrace({
-      at: Date.now(),
-      provider: options.provider,
-      model: options.model,
-      account: lastAccount,
-      reason,
-      fallback: false,
-      ok: false,
-      error: finalError.code,
-    })
-    throw finalError
   }
 
   private rememberSticky(options: GenerateOptions, entry: ResolvedKey): void {
@@ -541,9 +642,31 @@ export class OllamaCloudAdapter extends LlmAdapter {
       'user-agent': config.userAgent,
     }
     const policy = retryPolicy(config)
-    const wait = async (attempt: number): Promise<void> => {
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelay(attempt, policy)))
+    const wait = async (delayMs: number): Promise<void> => {
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => {
+          let settled = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const finish = (): void => {
+            if (settled) return
+            settled = true
+            if (timer !== undefined) clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+          }
+          const onAbort = (): void => finish()
+          timer = setTimeout(finish, delayMs)
+          signal?.addEventListener('abort', onAbort, { once: true })
+          if (signal?.aborted === true) finish()
+        })
+      }
       signal?.throwIfAborted()
+    }
+    const retryWait = (attempt: number, headers?: Headers): number => {
+      const fromHeader = headers === undefined
+        ? undefined
+        : retryAfterDelay(headers.get('retry-after'), { capMs: RETRY_AFTER_CAP_MS, jitter: 0.15 })
+      return fromHeader ?? retryDelay(attempt, policy)
     }
 
     for (let attempt = 0; ; attempt += 1) {
@@ -566,8 +689,9 @@ export class OllamaCloudAdapter extends LlmAdapter {
           signal: controller.signal,
         })
         if (attempt < policy.maxRetries && isRetryableStatus(response.status)) {
+          const delayMs = retryWait(attempt, response.headers)
           await response.body?.cancel()
-          await wait(attempt)
+          await wait(delayMs)
           continue
         }
         return response
@@ -580,13 +704,13 @@ export class OllamaCloudAdapter extends LlmAdapter {
             { cause: error },
           )
           if (attempt < policy.maxRetries) {
-            await wait(attempt)
+            await wait(retryWait(attempt))
             continue
           }
           throw timeout
         }
         if (attempt < policy.maxRetries) {
-          await wait(attempt)
+          await wait(retryWait(attempt))
           continue
         }
         throw error
@@ -672,10 +796,11 @@ export class OllamaCloudAdapter extends LlmAdapter {
     await this.cooldownWrites
   }
 
-  /** Manually clear all active account and model cooldowns. */
+  /** Manually clear active account/model cooldowns and reset the breaker. */
   clearCooldowns(): void {
     this.cooldowns.clear()
     this.modelCooldowns.clear()
+    this.breaker.reset()
     this.persistCooldowns()
   }
 
@@ -720,25 +845,39 @@ export class OllamaCloudAdapter extends LlmAdapter {
       .catch((err: unknown) => bestEffortFailed('persistCooldowns', err))
   }
 
-  private markCooldown(key: string, status: number, headers?: Headers, code?: string): void {
+  private markCooldown(key: string, error: LlmError): void {
+    const status = error.failure?.status ?? 0
+    const providerDelay = error.failure?.providerRetryAfterMs
+    const delayed = providerDelay !== undefined && providerDelay > 0
+      ? applyRetryAfterJitter(providerDelay, 0.15)
+      : undefined
     let delayMs = 30_000
     let reason = 'transport'
-    if (code === 'QUOTA' || status === 402) {
-      const seconds = Number(headers?.get('retry-after') ?? Number.NaN)
-      delayMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 10 * 60 * 1000
+    if (error.code === 'QUOTA' || status === 402) {
+      delayMs = delayed ?? 10 * 60 * 1000
       reason = 'quota'
-    } else if (code === 'INVALID_CREDENTIAL' || status === 401 || status === 403) {
+    } else if (error.code === 'INVALID_CREDENTIAL' || status === 401 || status === 403) {
       // 5 minutes (not 24h) so transient proxy, credential refresh, or local Ollama errors
       // do not permanently disable the provider for an entire day.
       delayMs = 5 * 60 * 1000
       reason = 'invalid-credential'
-    } else if (code === 'RATE_LIMIT' || status === 429) {
-      const seconds = Number(headers?.get('retry-after') ?? Number.NaN)
-      delayMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 60_000
+    } else if (error.code === 'RATE_LIMIT' || status === 429) {
+      delayMs = delayed ?? 60_000
       reason = 'rate-limit'
     }
     this.cooldowns.set(this.keyId(key), { until: Date.now() + delayMs, reason })
     this.persistCooldowns()
+  }
+
+  private isUpstreamFailure(error: LlmError): boolean {
+    const status = error.failure?.status
+    if (status === 502 || status === 503 || status === 504) return true
+    return error.code === 'TRANSPORT' || error.code === 'TIMEOUT'
+  }
+
+  private noteBreakerFailure(state: BreakerRunState, error: LlmError): void {
+    if (this.isUpstreamFailure(error)) state.outcome = 'upstream'
+    else if (state.outcome === undefined) state.outcome = 'ignored'
   }
 
   private isTransient(error: LlmError): boolean {

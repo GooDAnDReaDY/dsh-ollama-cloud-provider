@@ -166,3 +166,35 @@ test('rejects an oversized SSE event instead of buffering it (#152)', async () =
     )) {}
   }, /oversized stream event/i)
 })
+
+test('parses a non-SSE JSON completion body (#207)', async () => {
+  const response = new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } })
+  const chunks = await collectResponse(response)
+  assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'Hi'))
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
+test('non-SSE JSON body honors firstChunkTimeoutMs and cancellation (#207)', async () => {
+  let cancelled = false
+  const body = new ReadableStream<Uint8Array>({
+    start() {},
+    cancel() { cancelled = true },
+  })
+  const keepAlive = setInterval(() => {}, 10)
+  try {
+    await assert.rejects(async () => {
+      for await (const _chunk of parseChatStream(
+        new Response(body, { headers: { 'content-type': 'application/json' } }),
+        1_000,
+        undefined,
+        20,
+      )) {}
+    }, /first_chunk_timeout after 20ms/)
+  } finally {
+    clearInterval(keepAlive)
+  }
+  assert.equal(cancelled, true)
+})

@@ -7,6 +7,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 
 import { classifyStreamError } from '../errors.ts'
+import { readBodyText } from './stream-reader.ts'
 import { sseData } from './sse.ts'
 import { uniqueToolCallId } from './tool-call-id.ts'
 
@@ -83,6 +84,7 @@ export async function* parseChatStream(
   response: Response,
   idleTimeoutMs: number,
   signal: AbortSignal | undefined,
+  firstChunkTimeoutMs = idleTimeoutMs,
 ): AsyncIterable<StreamChunk> {
   if (response.body === null) {
     throw new LlmError('Ollama Cloud returned an empty response body', 'EMPTY_RESPONSE')
@@ -90,7 +92,14 @@ export async function* parseChatStream(
 
   const contentType = response.headers.get('content-type') ?? ''
   if (!contentType.includes('text/event-stream')) {
-    yield* parseCompletion(await response.json() as ChatChunk)
+    const text = await readBodyText(response.body, idleTimeoutMs, signal, 'completion', firstChunkTimeoutMs)
+    let parsed: ChatChunk
+    try {
+      parsed = JSON.parse(text) as ChatChunk
+    } catch (error) {
+      throw new LlmError('Ollama Cloud sent an invalid JSON response', 'MALFORMED_RESPONSE', { cause: error })
+    }
+    yield* parseCompletion(parsed)
     return
   }
 
@@ -112,7 +121,7 @@ export async function* parseChatStream(
   let sawContent = false
   let terminated = false
 
-  for await (const data of sseData(response.body, idleTimeoutMs, signal)) {
+  for await (const data of sseData(response.body, idleTimeoutMs, signal, firstChunkTimeoutMs)) {
     if (data === '[DONE]') {
       terminated = true
       break

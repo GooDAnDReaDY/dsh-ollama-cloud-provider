@@ -10,7 +10,16 @@ export interface PublicConfig {
   modelTransports: Readonly<Record<string, TransportId>>
   requestTimeoutMs: number
   streamIdleTimeoutMs: number
+  firstChunkTimeoutMs: number
+  idleChunkTimeoutMs: number
   attemptTimeoutMs: number
+  maxAttemptTimeoutMs: number
+  maxConcurrentPerAccount: number
+  queueTimeoutMs: number
+  circuitBreakerEnabled: boolean
+  circuitBreakerFailureThreshold: number
+  circuitBreakerWindowMs: number
+  circuitBreakerOpenMs: number
   retryMaxRetries: number
   retryBaseDelayMs: number
   retryMaxDelayMs: number

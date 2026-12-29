@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 import test from 'node:test'
 
-import { isNewerVersion, isTrustedReadRequest, isTrustedReadRequestVerified, isTrustedUpdateRequest, isTrustedUpdateRequestVerified } from '../src/plugin-updater.ts'
+import { isNewerVersion, isTrustedReadRequest, isTrustedReadRequestVerified, isTrustedUpdateRequest, isTrustedUpdateRequestVerified, resolveRuntimeTarget } from '../src/plugin-updater.ts'
 
 test('compares release and prerelease versions', () => {
   assert.equal(isNewerVersion('0.5.0', '0.5.1'), true)
@@ -19,7 +20,7 @@ test('accepts only a loopback same-origin update request', () => {
     host: '127.0.0.1:3080',
   }
   assert.equal(isTrustedUpdateRequest({ headers, socket: { remoteAddress: '127.0.0.1' } }), true)
-  assert.equal(isTrustedUpdateRequest({ headers, socket: { remoteAddress: '10.0.0.5' } }), false)
+  assert.equal(isTrustedUpdateRequest({ headers, socket: { remoteAddress: '203.0.113.5' } }), false)
   assert.equal(isTrustedUpdateRequest({
     headers: { ...headers, origin: 'http://evil.example:3080' },
     socket: { remoteAddress: '127.0.0.1' },
@@ -101,4 +102,82 @@ test('desktop shell requests require host verification', async () => {
     headers: { ...desktop03.headers, cookie: 'dsh-desktop-session=' },
     socket: desktop.socket,
   }, async () => true), false)
+})
+
+test('updater resolves the web profile under DSH_HOME (#185)', () => {
+  const target = resolveRuntimeTarget({
+    env: { DSH_HOME: '/sandbox' },
+    argv: ['node', '/opt/dsh/cli.js', 'web'],
+    home: '/home/tester/.dsh',
+  })
+  assert.equal(target.profileName, 'web')
+  assert.equal(target.profileDir, resolve('/sandbox/profiles/web'))
+  assert.equal(target.conflict, undefined)
+})
+
+test('updater resolves a named profile under DSH_HOME (#185)', () => {
+  const fromEnv = resolveRuntimeTarget({
+    env: { DSH_HOME: '/sandbox', DSH_PROFILE_NAME: 'work' },
+    argv: ['node', '/opt/dsh/cli.js'],
+    home: '/home/tester/.dsh',
+  })
+  assert.equal(fromEnv.profileName, 'work')
+  assert.equal(fromEnv.profileDir, resolve('/sandbox/profiles/work'))
+  assert.equal(fromEnv.conflict, undefined)
+
+  const fromArgv = resolveRuntimeTarget({
+    env: { DSH_HOME: '/sandbox' },
+    argv: ['node', '/opt/dsh/cli.js', '--profile', 'work'],
+    home: '/home/tester/.dsh',
+  })
+  assert.equal(fromArgv.profileName, 'work')
+  assert.equal(fromArgv.profileDir, resolve('/sandbox/profiles/work'))
+  assert.equal(fromArgv.conflict, undefined)
+})
+
+test('updater honors an explicit profile directory (#185)', () => {
+  const target = resolveRuntimeTarget({
+    env: { DSH_PROFILE_DIR: '/custom/profiles/alt' },
+    argv: ['node', '/opt/dsh/cli.js'],
+    home: '/home/tester/.dsh',
+  })
+  assert.equal(target.profileName, 'alt')
+  assert.equal(target.profileDir, resolve('/custom/profiles/alt'))
+  assert.equal(target.conflict, undefined)
+})
+
+test('updater falls back to ~/.dsh for an empty DSH_HOME (#185)', () => {
+  const target = resolveRuntimeTarget({
+    env: { DSH_HOME: '   ' },
+    argv: ['node', '/opt/dsh/cli.js', 'web'],
+    home: '/home/tester/.dsh',
+  })
+  assert.equal(target.profileName, 'web')
+  assert.equal(target.profileDir, resolve('/home/tester/.dsh/profiles/web'))
+  assert.equal(target.conflict, undefined)
+})
+
+test('updater refuses a conflicting profile name and directory (#185)', () => {
+  const conflict = resolveRuntimeTarget({
+    env: { DSH_PROFILE_DIR: '/sandbox/profiles/web', DSH_PROFILE_NAME: 'work' },
+    argv: ['node', '/opt/dsh/cli.js'],
+    home: '/home/tester/.dsh',
+  })
+  assert.match(conflict.conflict ?? '', /does not match profile directory/)
+  assert.equal(conflict.profileDir, resolve('/sandbox/profiles/web'))
+
+  const matching = resolveRuntimeTarget({
+    env: {},
+    argv: ['node', '/opt/dsh/cli.js', '/home/tester/.dsh/profiles/alt'],
+    home: '/home/tester/.dsh',
+  })
+  assert.equal(matching.profileName, 'alt')
+  assert.equal(matching.conflict, undefined)
+
+  const invalid = resolveRuntimeTarget({
+    env: { DSH_PROFILE_NAME: '../escape', DSH_HOME: '/sandbox' },
+    argv: ['node', '/opt/dsh/cli.js'],
+    home: '/home/tester/.dsh',
+  })
+  assert.match(invalid.conflict ?? '', /invalid profile name/)
 })

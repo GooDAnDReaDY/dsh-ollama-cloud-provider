@@ -82,13 +82,16 @@ graph LR
 - **官方余额与用量分析**：集成官方 `/api/balance` 与 `/api/usage`，呈现可用额度、已购额度、24小时/7天/30天支出及按模型细分报表。
 - **多账号智能轮换**：在输出首个 Token 之前，遇到 401/403/429 或额度耗尽自动切换至备用账号。冷却时间通过 SHA-256 哈希安全持久化。
 - **会话粘性与路由规则**：支持单会话锁定同一账号，以及基于 Glob 通配符的 `模型 → 账号` 绑定规则。
+- **拆分超时**：`firstChunkTimeoutMs` 限制首个流事件等待并在响应前允许账号轮换；`idleChunkTimeoutMs` 在流开始后遇停顿直接中止而不重试；`maxAttemptTimeoutMs` 限制单次尝试总预算。
+- **按账号并发限制**：`maxConcurrentPerAccount` 将并发请求分散到空闲账号，超额请求进入可取消的 FIFO 队列，并在 `/state` 与 `/status` 暴露 `inFlight`/`queued` 计数。
+- **上游断路器**：连续 502/503/504/网络/超时失败后打开，放行一次 half-open 探测并快速失败并给出重试提示；严格解析 `Retry-After`（秒或 HTTP 日期），用于重试与冷却并带上限与 ±15% 抖动。
 - **成本透明估算**：依据官方发布的价目表（包含闲时优惠折扣）进行费用估算，支持按模型覆盖价格。
 - **Web UI 与交互卡片**：
   - **设置 → Ollama Cloud**：密钥配置、余额显示、账号池管理、模型白名单与协议切换。
   - **侧边栏配额指示卡片**：环形展示最高额度窗口（默认关闭且不产生后台轮询；可在名称旁显示 `planLabel`，例如 `PRO`）。
   - **中央用量分析面板**：支出窗口、请求热力图与用量走势。
 - **`/ollama` 快捷指令**：快速查询状态、额度、余额、账号列表与执行联通性测试。
-- **一键热更新**：在 DSH 设置页直接检测 npm 最新版本并快速安装更新。
+- **一键热更新**：在 DSH 设置页直接检测 npm 最新版本并快速安装更新；通过 `DSH_PROFILE_DIR`、`DSH_HOME` 或 `~/.dsh` 解析目标配置文件，名称与目录冲突时拒绝安装。
 
 ## Requirements / 系统要求
 
@@ -101,9 +104,9 @@ graph LR
 从 registry 安装已发布版本：
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.45
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.48
 # DSH 桌面端：
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.45
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.48
 ```
 
 安装完成后重启 dsh 或 DSH 桌面端，在模型列表中选择 **Ollama Cloud** 即可。
@@ -161,7 +164,16 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.45
 | `modelTransports` | `{}` |
 | `requestTimeoutMs` | `300000` |
 | `streamIdleTimeoutMs` | `300000` |
+| `firstChunkTimeoutMs` | `attemptTimeoutMs` 或 `streamIdleTimeoutMs` |
+| `idleChunkTimeoutMs` | `streamIdleTimeoutMs` |
 | `attemptTimeoutMs` | `0`（关闭） |
+| `maxAttemptTimeoutMs` | `attemptTimeoutMs` |
+| `maxConcurrentPerAccount` | `0`（关闭） |
+| `queueTimeoutMs` | `15000` |
+| `circuitBreakerEnabled` | `true` |
+| `circuitBreakerFailureThreshold` | `5` |
+| `circuitBreakerWindowMs` | `60000` |
+| `circuitBreakerOpenMs` | `30000` |
 | `retryMaxRetries` | `0` |
 | `retryBaseDelayMs` | `250` |
 | `retryMaxDelayMs` | `2000` |
@@ -229,6 +241,7 @@ DSH Desktop（暗黑主题）中的 Ollama Cloud 设置与用量面板：
 - **手动目录条目** — 添加目录中不存在的模型。
 - **生成默认值** — 采样与输出限制。
 - **连接** — 基础地址、超时、输出上限、上下文覆盖。
+- **超时与保护** — 首块/空闲/最大尝试超时、每账号并发限制与排队超时、断路器设置。
 - **发现** — 使用一次性密钥探测未保存的端点。
 - **侧边栏** — 显示/隐藏配额卡片与计划标签。
 - **插件更新** — 当前/最新版本与立即更新。

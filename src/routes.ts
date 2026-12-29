@@ -45,6 +45,15 @@ import { redactText, safeErrorMessage } from './sanitize.ts'
 import type { UsageRange, UsageReader } from './usage.ts'
 
 const MAX_BODY_BYTES = 256 * 1024
+const CLOSED_CIRCUIT = { state: 'closed', consecutiveFailures: 0, openUntil: null, retryAfterSec: 0 }
+
+function circuitOf(adapter: OllamaCloudAdapter): typeof CLOSED_CIRCUIT | ReturnType<OllamaCloudAdapter['circuitState']> {
+  return adapter.circuitState?.() ?? CLOSED_CIRCUIT
+}
+
+function concurrencyOf(adapter: OllamaCloudAdapter, key: string): { inFlight: number; queued: number } {
+  return adapter.concurrencyCounters?.(key) ?? { inFlight: 0, queued: 0 }
+}
 
 export interface RouteDeps {
   readonly config: () => ResolvedConfig
@@ -327,7 +336,16 @@ function configOps(patch: Record<string, unknown>): Array<{ op: 'set' | 'unset';
   if ('modelTransports' in patch) set('modelTransports', cleanTransports(patch.modelTransports))
   if ('requestTimeoutMs' in patch) set('requestTimeoutMs', patch.requestTimeoutMs)
   if ('streamIdleTimeoutMs' in patch) set('streamIdleTimeoutMs', patch.streamIdleTimeoutMs)
+  if ('firstChunkTimeoutMs' in patch) set('firstChunkTimeoutMs', patch.firstChunkTimeoutMs)
+  if ('idleChunkTimeoutMs' in patch) set('idleChunkTimeoutMs', patch.idleChunkTimeoutMs)
   if ('attemptTimeoutMs' in patch) set('attemptTimeoutMs', patch.attemptTimeoutMs)
+  if ('maxAttemptTimeoutMs' in patch) set('maxAttemptTimeoutMs', patch.maxAttemptTimeoutMs)
+  if ('maxConcurrentPerAccount' in patch) set('maxConcurrentPerAccount', patch.maxConcurrentPerAccount)
+  if ('queueTimeoutMs' in patch) set('queueTimeoutMs', patch.queueTimeoutMs)
+  if ('circuitBreakerEnabled' in patch) set('circuitBreakerEnabled', patch.circuitBreakerEnabled === true)
+  if ('circuitBreakerFailureThreshold' in patch) set('circuitBreakerFailureThreshold', patch.circuitBreakerFailureThreshold)
+  if ('circuitBreakerWindowMs' in patch) set('circuitBreakerWindowMs', patch.circuitBreakerWindowMs)
+  if ('circuitBreakerOpenMs' in patch) set('circuitBreakerOpenMs', patch.circuitBreakerOpenMs)
   if ('retryMaxRetries' in patch) set('retryMaxRetries', patch.retryMaxRetries)
   if ('retryBaseDelayMs' in patch) set('retryBaseDelayMs', patch.retryBaseDelayMs)
   if ('retryMaxDelayMs' in patch) set('retryMaxDelayMs', patch.retryMaxDelayMs)
@@ -442,6 +460,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
       source = hit.source
     }
     const health = hit === undefined ? undefined : deps.adapter.accountHealth(hit.key)
+    const counters = hit === undefined ? { inFlight: 0, queued: 0 } : concurrencyOf(deps.adapter, hit.key)
     accounts.push({
       ...slot,
       configured,
@@ -449,6 +468,8 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
       active: activeLabel === slot.label,
       coolingUntil: health?.coolingUntil ?? 0,
       mark: health?.reason ?? '',
+      inFlight: counters.inFlight,
+      queued: counters.queued,
       usage: hit === undefined ? null : usageByLabel.get(slot.label) ?? null,
     })
   }
@@ -493,6 +514,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
     models,
     usage: usage ?? null,
     routing: deps.adapter.routingTrace(),
+    circuit: circuitOf(deps.adapter),
     revision: settingsRevision(ctx),
     configWritable: typeof getSettings(ctx)?.mutate === 'function' && getSettings(ctx)?.writable !== false,
     ...(providerError === undefined ? {} : { providerError }),
@@ -562,6 +584,7 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
         providers: [PROVIDER],
         accounts: config.accounts.length + 1,
         models: models.length,
+        circuit: circuitOf(deps.adapter),
         ...(providerError ? { providerError } : {}),
       })
     } catch (error) {
@@ -572,7 +595,16 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
   route('/dsh-ollama/status', async (req, res) => {
     if (!readOnly(req, res)) return
     try {
-      json(res, 200, await probeServiceCached(deps.config(), fetch))
+      const probe = await probeServiceCached(deps.config(), fetch)
+      const resolved = await deps.pool.resolveAll(PROVIDER).catch((err: unknown) => {
+        bestEffortFailed('status:pool.resolveAll', err)
+        return []
+      })
+      const concurrency = resolved.map((entry) => ({
+        label: entry.label ?? 'default',
+        ...concurrencyOf(deps.adapter, entry.key),
+      }))
+      json(res, 200, { ...probe, circuit: circuitOf(deps.adapter), concurrency })
     } catch (error) {
       json(res, 200, {
         ok: false,
@@ -580,6 +612,7 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
         latencyMs: 0,
         checkedAt: new Date().toISOString(),
         error: error instanceof Error ? error.message : 'status failed',
+        circuit: circuitOf(deps.adapter),
       })
     }
   })
