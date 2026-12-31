@@ -45,6 +45,7 @@ export interface Draft {
   maxConcurrentPerAccount: string
   queueTimeoutMs: string
   circuitBreakerEnabled: boolean
+  autoTransportFallback: boolean
   circuitBreakerFailureThreshold: string
   circuitBreakerWindowMs: string
   circuitBreakerOpenMs: string
@@ -124,6 +125,7 @@ export function draftOf(state: HostState): Draft {
     maxConcurrentPerAccount: String(state.config.maxConcurrentPerAccount ?? 0),
     queueTimeoutMs: String(state.config.queueTimeoutMs ?? 15000),
     circuitBreakerEnabled: state.config.circuitBreakerEnabled !== false,
+    autoTransportFallback: state.config.autoTransportFallback === true,
     circuitBreakerFailureThreshold: String(state.config.circuitBreakerFailureThreshold ?? 5),
     circuitBreakerWindowMs: String(state.config.circuitBreakerWindowMs ?? 60000),
     circuitBreakerOpenMs: String(state.config.circuitBreakerOpenMs ?? 30000),
@@ -286,6 +288,7 @@ export function draftPatch(draft: Draft): DraftPatch {
     maxConcurrentPerAccount: field('maxConcurrentPerAccount', () => boundedNumber(draft.maxConcurrentPerAccount, 0, 64, true, 'maxConcurrentPerAccount')),
     queueTimeoutMs: field('queueTimeoutMs', () => boundedNumber(draft.queueTimeoutMs, 1, 600_000, true, 'queueTimeoutMs')),
     circuitBreakerEnabled: draft.circuitBreakerEnabled,
+    autoTransportFallback: draft.autoTransportFallback,
     circuitBreakerFailureThreshold: field('circuitBreakerFailureThreshold', () => boundedNumber(draft.circuitBreakerFailureThreshold, 1, 100, true, 'circuitBreakerFailureThreshold')),
     circuitBreakerWindowMs: field('circuitBreakerWindowMs', () => boundedNumber(draft.circuitBreakerWindowMs, 1_000, 600_000, true, 'circuitBreakerWindowMs')),
     circuitBreakerOpenMs: field('circuitBreakerOpenMs', () => boundedNumber(draft.circuitBreakerOpenMs, 1_000, 600_000, true, 'circuitBreakerOpenMs')),

@@ -108,12 +108,16 @@ graph LR
 - **Model fallback chains**: `fallbackChains` rules (`pattern → fallbacks`) switch to the next model only before streaming starts when every account for the primary model is exhausted (429/503/504/408, model quota, unsupported model). Up to 3 switches per turn, de-duplicated models, vision/tool compatibility checks, and `requestedModel`/`servedModel`/`fallbackReason` in the request log (#189).
 - **Account diagnostics**: `POST /dsh-ollama/accounts/probe` checks all keys with bounded concurrency and an 8-second timeout, never returns keys or raw headers, and powers the Settings **Check all accounts** table; `POST /dsh-ollama/cooldowns/reset` accepts `{ accountId }` for one-account resets (#191).
 - **Context auto-calibration**: context-length rejections are classified, the factual ceiling is extracted and stored as `calibratedContextWindow` for 7 days in the catalog cache, and one safe pre-response retry lowers `num_ctx`; messages are never trimmed and prompt-too-long returns a clear error (#204).
+- **Automatic transport fallback**: optional `autoTransportFallback` retries once on the other wire transport before streaming when an inherited transport fails with 500/502/422 or `MALFORMED_RESPONSE`, records `transportUsed` / `transportFallback` in the request log, and remembers the working `(model, transport)` pair for 30 minutes; explicit per-model transports are never overridden (#206).
+- **Model ping**: `POST /dsh-ollama/models/ping`, `/ollama ping <model>` and a **Test** button in the Models card send a minimal request (`max_tokens: 16`, reasoning off, 15 s timeout) with single-flight and a 3-second per-model rate limit, returning `accountLabel`, `transport`, `ttftMs`, `totalMs`, `httpStatus` and a sanitized error summary; ping entries are marked `isProbe: true` and excluded from heatmap analytics (#208).
+- **Sanitized diagnostics**: `GET /dsh-ollama/diagnostics`, `/ollama diag` and **Copy diagnostics** produce an allowlisted ≤32 KiB report with versions, runtime/circuit/cooldown/catalog state and the last 10 request metadata rows, after double-pass masking of tokens, headers, local paths and private IPs (#209).
+- **Config portability**: `GET /dsh-ollama/config/export` and `POST /dsh-ollama/config/import` (with `dryRun` preview) move an allowlisted JSON document without any API keys, tokens or local paths; import maps `accountRules` by existing account labels, validates URLs through the SSRF checker, drops secrets/unknown fields, rejects `__proto__`/`constructor`/`prototype`, and enforces a 128 KiB body limit (#202).
 - **Price estimates** from the published Ollama pricing table, including off-peak rates, with per-model overrides.
 - **Browser UI**:
   - **Settings → Ollama Cloud**: key, balance, accounts, rules, model allowlist, per-model transport, connection settings.
   - **Sidebar quota card** (off by default, and it does not poll `/state` while disabled): a ring with the highest used window and rows with remaining credits or legacy windows; an optional `planLabel` is shown next to the provider name.
   - **Center quota panel**: spend windows, spend by model, accounts, routing trace, usage analytics and a request heatmap.
-- **`/ollama` command** for status, usage, balance, accounts, models, rules and `test [model]`.
+- **`/ollama` command** for status, usage, balance, accounts, models, rules, `test [model]`, `ping <model>` and `diag`.
 - **TUI settings section** for terminal profiles.
 - **One-click plugin update** in Settings → Ollama Cloud; resolves the target profile through `DSH_PROFILE_DIR`, `DSH_HOME` or `~/.dsh` and refuses installs when the profile name and directory conflict.
 
@@ -128,9 +132,9 @@ graph LR
 Install the published package from the registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.49
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.50
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.49
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 ```
 
 Restart dsh (or DSH Desktop), then pick **Ollama Cloud** in the model picker.
@@ -147,6 +151,7 @@ when developing the plugin itself; see [Development](#development).
     apiKeyEnv: OLLAMA_API_KEY      # default
     # apiKey: ...                  # composition only, never commit
     transport: native              # native | openai-chat
+    autoTransportFallback: false   # retry once on the other transport pre-response
     requestTimeoutMs: 300000
     streamIdleTimeoutMs: 300000
     visibleModels: []
@@ -190,6 +195,7 @@ Every field except `apiKey` is volatile and appears in dsh settings.
 | `maxConcurrentPerAccount` | `0` | Max in-flight requests per account; `0` disables the limiter. |
 | `queueTimeoutMs` | `15000` | Max wait in the concurrency queue. |
 | `circuitBreakerEnabled` | `true` | Enable the upstream circuit breaker. |
+| `autoTransportFallback` | `false` | Retry once on the other transport before streaming on 500/502/422 or malformed protocol errors for inherited transports; TTL 30 minutes. |
 | `circuitBreakerFailureThreshold` | `5` | Consecutive upstream failures that open the circuit. |
 | `circuitBreakerWindowMs` | `60000` | Window for counting consecutive failures. |
 | `circuitBreakerOpenMs` | `30000` | Open duration before the half-open probe (backoff up to 120 s). |
@@ -280,16 +286,18 @@ Open **Settings → Ollama Cloud**:
 - **Model → account rules** — glob rules.
 - **Routing** — sticky session per conversation and ordered/adaptive routing strategy.
 - **Fallback chains** — ordered model fallback rules with enable toggle.
-- **Models** — search, refresh the live catalog, hide models, override the wire transport per model (or leave it inherited), see price, context and capabilities.
+- **Models** — search, refresh the live catalog, hide models, override the wire transport per model (or leave it inherited), see price, context and capabilities, and **Test** one model inline with TTFT/total timing and a sanitized error.
 - **Manual catalog entries** — add models the catalog does not list.
 - **Generation defaults** — sampling and output limits.
 - **Connection** — native and OpenAI bases, usage and balance endpoints, transport, timeouts, output cap and context override.
-- **Timeouts & protection** — split first-chunk/idle/max-attempt timeouts, per-account concurrency limit and queue timeout, and circuit breaker settings.
+- **Timeouts & protection** — split first-chunk/idle/max-attempt timeouts, per-account concurrency limit and queue timeout, circuit breaker and automatic transport fallback.
 - **Discover** — probe an unsaved endpoint with a one-shot key before saving it.
 - **Sidebar** — show or hide the quota card, and an optional plan label (for example `PRO`) shown next to the provider name.
+- **Config portability** — **Export** an allowlisted JSON config and **Import** with a dry-run preview, diff, warnings and apply; secrets never enter the file.
+- **Diagnostics** — **Copy diagnostics** copies the sanitized Markdown report, with a selectable textarea fallback when clipboard access is unavailable.
 - **Plugin update** — current/latest version and **Update now**.
 
-The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/key`, `/key/clear`, `/cooldowns/reset`, `/accounts/probe`, `/refresh`, `/models/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota and includes the circuit breaker state, per-account `inFlight`/`queued` counters and adaptive `health` metrics. `/accounts/probe` is single-flight and rate-limited (5 s), runs at most 3 concurrent read-only checks with an 8 s per-account timeout and returns sanitized rows without keys. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
+The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage`, `/balance`, `/config`, `/config/export`, `/config/import`, `/key`, `/key/clear`, `/cooldowns/reset`, `/accounts/probe`, `/models/ping`, `/models/refresh`, `/diagnostics`, `/refresh`, `/discover`, `/test` and `/update`. `/status` probes the public tag endpoint without a key or quota and includes the circuit breaker state, per-account `inFlight`/`queued` counters and adaptive `health` metrics. `/accounts/probe` is single-flight and rate-limited (5 s), runs at most 3 concurrent read-only checks with an 8 s per-account timeout and returns sanitized rows without keys. `/models/ping` is single-flight per model, rate-limited to one request per 3 s and capped at 15 s. `/config/export` and `/diagnostics` are allowlisted, sanitized and protected by the read host/origin gate; `/config/import` requires the full write guard and accepts at most 128 KiB. Writes require JSON, an `Origin` or `Referer` matching `Host` (the Desktop renderer is identified by its `dsh-auth-*` cookie and desktop user agent when both headers are absent), and are restricted to loopback (`127.0.0.1` / `::1`); a write without any source identity is rejected with 403.
 
 ## Command
 
@@ -301,6 +309,8 @@ The Host serves `/dsh-ollama/state`, `/health`, `/status`, `/analytics`, `/usage
 /ollama models            # ids, price, context, capabilities
 /ollama rules             # model → account rules
 /ollama test [model]      # minimal real request
+/ollama ping <model>      # live single-model diagnostics with TTFT/total/account/transport
+/ollama diag              # copy-ready sanitized Markdown diagnostics report
 ```
 
 ## Verified API facts
@@ -329,7 +339,7 @@ node scripts/probe.mjs
 
 ## Visual verification
 
-The Ollama Cloud settings page in DSH Desktop (light theme): account diagnostics, routing strategy and model fallback chains.
+Two scrolled views of the Ollama Cloud settings page in DSH Desktop (light theme): the Models card with the per-model **Test** action, automatic transport fallback, config portability and sanitized diagnostics.
 
 ![Ollama Cloud settings](media/visual-verification.png)
 
@@ -339,8 +349,10 @@ The Ollama Cloud settings page in DSH Desktop (light theme): account diagnostics
 - The update route accepts the Desktop renderer only when its `dsh-auth-*` cookie passes host verification against the local host, matching the other write routes.
 - API keys are resolved through the DSH credential service; the browser only learns whether a key is configured, never its value.
 - Custom endpoint URLs must be absolute `http(s)` without embedded credentials or fragments; link-local and metadata addresses are refused.
-- `/status` is cached for 10 seconds, while refresh, test, endpoint-discovery and account-probe routes are single-flight and rate-limited.
+- `/status` is cached for 10 seconds, while refresh, test, endpoint-discovery, account-probe and model-ping routes are single-flight and rate-limited; config import is capped at 128 KiB and diagnostics at 32 KiB.
 - The account probe returns only `accountId`, status, latency, cooldown metadata and a sanitized error summary; API keys and raw upstream headers never leave the host.
+- Config export uses an explicit allowlist with no keys, tokens, env names or local paths; config import enforces the 128 KiB limit, validates URLs through the SSRF checker, drops secret/unknown fields and rejects `__proto__`/`constructor`/`prototype`.
+- Diagnostics applies a strict allowlist plus double-pass sanitization for tokens, `Authorization`/cookie headers, local paths and private IPs; the report is capped at 32 KiB and never includes raw environment or full config.
 
 ## Troubleshooting
 
@@ -354,6 +366,7 @@ The Ollama Cloud settings page in DSH Desktop (light theme): account diagnostics
 - **502/504 from the gateway** — the key rotates to the next account; the routing table shows `rotation`.
 - **Context window exceeded** — the adapter reads the actual limit from the upstream error, caches it for 7 days and retries once with a lower `num_ctx`. If the prompt itself is too large, it returns a clear error with the detected limit and never trims your messages.
 - **Fallback model never used** — fallback switches happen only before streaming starts and only on 429/503/504/408, model quota or unsupported-model errors; vision/tool requests skip models lacking those capabilities.
+- **Native transport fails with 500 on tools** — enable `autoTransportFallback`; the next request uses the working transport for 30 minutes, and explicit per-model transport overrides disable the fallback. Check `/ollama ping <model>` or the **Test** button for the real transport, account and TTFT.
 
 ## Limitations
 

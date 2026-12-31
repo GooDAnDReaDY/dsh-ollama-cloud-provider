@@ -35,14 +35,14 @@ import {
   sortForPicker,
   type EffectiveModel,
 } from './catalog.ts'
-import type { ResolvedConfig } from './config.ts'
+import type { ResolvedConfig, TransportId } from './config.ts'
 import type { KeyResolver, ResolvedKey } from './credentials.ts'
 import { classifyResponseError, parseContextLimit } from './errors.ts'
 import { effectiveNumCtx } from './context-override.ts'
 import { hasImages, resolveImages, type ImageMap } from './images.ts'
 import { buildChatBody, buildNativeBody } from './messages.ts'
 import { applyRetryAfterJitter, isRetryableStatus, retryAfterDelay, retryDelay, retryPolicy } from './retry.ts'
-import { redactText } from './sanitize.ts'
+import { redactText, sanitizeDiagnosticsText } from './sanitize.ts'
 import { PROVIDER } from './provider-ids.ts'
 import { recordRequest as defaultRecordRequest, type RequestOutcome } from './request-log.ts'
 import {
@@ -67,6 +67,23 @@ export interface RoutingTraceEntry {
   readonly fallback: boolean
   readonly ok: boolean
   readonly error?: string
+}
+
+export interface ModelPingOptions {
+  readonly modelId: string
+  readonly accountId?: string
+  readonly transport?: TransportId
+}
+
+export interface ModelPingResult {
+  readonly ok: boolean
+  readonly modelId: string
+  readonly accountLabel: string
+  readonly transport: TransportId
+  readonly ttftMs: number | null
+  readonly totalMs: number
+  readonly httpStatus: number
+  readonly errorSummary?: string
 }
 
 export interface OllamaCloudAdapterDeps {
@@ -94,6 +111,8 @@ export interface OllamaCloudAdapterDeps {
   readonly debug?: (message: string) => void
   /** Test seam for the account probe timeout. */
   readonly probeTimeoutMs?: number
+  /** Test seam for the single-model ping timeout. */
+  readonly pingTimeoutMs?: number
   /** Test seam for the circuit breaker clock. */
   readonly now?: () => number
 }
@@ -115,6 +134,7 @@ type ModelAttemptOutcome = { readonly kind: 'success' } | {
   readonly streamed: boolean
   readonly eligibleFallback: boolean
   readonly lastAccount: string
+  readonly transportUsed: TransportId
 }
 
 interface RunModelContext {
@@ -131,6 +151,9 @@ interface RunModelContext {
   readonly breakerState: BreakerRunState
   readonly contextState: { retried: boolean }
   readonly runStartedAt: number
+  readonly transportOverride?: TransportId
+  readonly transportFallback: boolean
+  readonly droppedTools: number
 }
 
 const FALLBACK_ELIGIBLE_CODES = new Set([
@@ -146,6 +169,12 @@ interface BreakerRunState {
 }
 
 const RETRY_AFTER_CAP_MS = 5 * 60_000
+const TRANSPORT_FALLBACK_TTL_MS = 30 * 60_000
+const TRANSPORT_FALLBACK_STATUSES = new Set([500, 502, 422])
+
+function alternateTransport(transport: TransportId): TransportId {
+  return transport === 'native' ? 'openai-chat' : 'native'
+}
 
 function failureCode(error: LlmError): string {
   if (error.code === 'TIMEOUT') {
@@ -199,6 +228,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
   private readonly limiter = new AccountConcurrencyLimiter()
   private readonly breaker: CircuitBreaker
   private readonly health = new AccountHealthTracker()
+  private readonly transportCache = new Map<string, { transport: TransportId; until: number }>()
   private readonly now: () => number
   private warnedTools = false
 
@@ -364,8 +394,10 @@ export class OllamaCloudAdapter extends LlmAdapter {
         images = await resolveImages(options, store, options.signal)
       }
       let bodyOptions: GenerateOptions = options
+      let droppedTools = 0
       if (options.tools !== undefined) {
         const limited = limitTools(options.tools) ?? []
+        droppedTools = Math.max(0, options.tools.length - limited.length)
         if (!this.warnedTools) {
           const warning = toolCapWarning(options.tools, limited)
           if (warning !== undefined) {
@@ -394,40 +426,64 @@ export class OllamaCloudAdapter extends LlmAdapter {
       }
 
       const contextState = { retried: false }
+      const transportState = { switched: false }
       let fallbackReason: string | undefined
       let lastError: LlmError | undefined
       for (let index = 0; index < candidates.length; index += 1) {
         const modelId = candidates[index]
         if (modelId === undefined) continue
         const isFallback = index > 0
-        const attempt = this.runModelAttempt({
-          options,
-          requestedModel,
-          modelId,
-          isFallback,
-          fallbackReason,
-          config,
-          baseKeys,
-          images,
-          bodyOptions,
-          record,
-          breakerState,
-          contextState,
-          runStartedAt,
-        })
-        let step = await attempt.next()
-        while (!step.done) {
-          yield step.value
-          step = await attempt.next()
+        let transportOverride: TransportId | undefined
+        let transportFallback = false
+        for (;;) {
+          const attempt = this.runModelAttempt({
+            options,
+            requestedModel,
+            modelId,
+            isFallback,
+            fallbackReason,
+            config,
+            baseKeys,
+            images,
+            bodyOptions,
+            record,
+            breakerState,
+            contextState,
+            runStartedAt,
+            ...(transportOverride === undefined ? {} : { transportOverride }),
+            transportFallback,
+            droppedTools,
+          })
+          let step = await attempt.next()
+          while (!step.done) {
+            yield step.value
+            step = await attempt.next()
+          }
+          const outcome = step.value
+          if (outcome.kind === 'success') return
+          lastError = outcome.error
+          if (
+            !outcome.streamed
+            && !transportState.switched
+            && this.canAutoTransportFallback(modelId, config)
+            && this.isTransportFallbackError(outcome.error)
+          ) {
+            const nextTransport = alternateTransport(outcome.transportUsed)
+            transportState.switched = true
+            transportOverride = nextTransport
+            transportFallback = true
+            this.deps.warn?.(
+              `Ollama Cloud transport fallback: ${modelId} ${outcome.transportUsed} -> ${nextTransport} (${failureCode(outcome.error)})`,
+            )
+            continue
+          }
+          if (outcome.streamed || !outcome.eligibleFallback) throw outcome.error
+          const next = candidates[index + 1]
+          if (next === undefined) throw outcome.error
+          fallbackReason = failureCode(outcome.error)
+          this.deps.warn?.(`Ollama Cloud fallback: ${requestedModel} -> ${next} (${fallbackReason})`)
+          break
         }
-        const outcome = step.value
-        if (outcome.kind === 'success') return
-        lastError = outcome.error
-        if (outcome.streamed || !outcome.eligibleFallback) throw outcome.error
-        const next = candidates[index + 1]
-        if (next === undefined) throw outcome.error
-        fallbackReason = failureCode(outcome.error)
-        this.deps.warn?.(`Ollama Cloud fallback: ${requestedModel} -> ${next} (${fallbackReason})`)
       }
       throw lastError ?? new LlmError('llm-ollama-cloud: no model attempt succeeded', 'TRANSPORT')
     } finally {
@@ -452,8 +508,17 @@ export class OllamaCloudAdapter extends LlmAdapter {
       breakerState,
       contextState,
       runStartedAt,
+      transportOverride,
+      transportFallback,
+      droppedTools,
     } = ctx
     const model = effectiveModel(modelId, config)
+    const allowTransportFallback = this.canAutoTransportFallback(modelId, config)
+    const resolvedTransport = transportOverride
+      ?? (allowTransportFallback ? this.preferredTransport(modelId, model.transport, config) : model.transport)
+    const modelForAttempt: EffectiveModel = resolvedTransport === model.transport
+      ? model
+      : { ...model, transport: resolvedTransport }
     const rawKeys = orderKeysForModel(baseKeys, modelId, config.modelAccountRules)
     const matchedRule = matchModelAccount(modelId, config.modelAccountRules)
     const rule = matchedRule !== undefined && rawKeys.some((entry) => (entry.label ?? 'default') === matchedRule)
@@ -498,12 +563,14 @@ export class OllamaCloudAdapter extends LlmAdapter {
     const preferredKeys = availableKeys.filter((entry) => !this.modelCoolingDown(entry.key, modelId))
     keys = preferredKeys.length > 0 ? preferredKeys : availableKeys
 
-    const url = endpointFor(model.transport, config)
+    const url = endpointFor(modelForAttempt.transport, config)
     const modelOptions: GenerateOptions = modelId === options.model ? options : { ...options, model: modelId }
-    const requestedNumCtx = model.transport === 'native' ? effectiveNumCtx(config, options.sessionId) : undefined
-    const body = model.transport === 'openai-chat'
-      ? buildChatBody(modelOptions, model, config, images)
-      : buildNativeBody(modelOptions, model, config, images, requestedNumCtx)
+    const requestedNumCtx = modelForAttempt.transport === 'native'
+      ? effectiveNumCtx(config, options.sessionId)
+      : undefined
+    const body = modelForAttempt.transport === 'openai-chat'
+      ? buildChatBody(modelOptions, modelForAttempt, config, images)
+      : buildNativeBody(modelOptions, modelForAttempt, config, images, requestedNumCtx)
 
     let lastError: LlmError | undefined
     let lastAccount = 'default'
@@ -544,6 +611,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
           ok,
           ...(ok && ttftMs !== undefined ? { ttftMs } : {}),
         })
+        const transportObserved = transportFallback || modelForAttempt.transport !== model.transport
         record(options.provider, modelId, options.purpose, entry.label ?? 'default', attemptReason, {
           at: attemptStartedAt,
           ok,
@@ -555,6 +623,13 @@ export class OllamaCloudAdapter extends LlmAdapter {
             : {}),
           ...(repairedToolCalls > 0 ? { repairedToolCalls } : {}),
           ...(calibratedForAttempt === undefined ? {} : { calibratedContextWindow: calibratedForAttempt }),
+          ...(transportObserved
+            ? {
+                transportUsed: modelForAttempt.transport,
+                ...(transportFallback ? { transportFallback: true } : {}),
+              }
+            : {}),
+          ...(droppedTools > 0 ? { toolsDroppedCount: droppedTools } : {}),
         })
       }
       const onRepair = (kind: string): void => {
@@ -567,7 +642,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
         let responseError: LlmError | undefined
         let attemptBody = body
         for (;;) {
-          response = await this.send(url, entry.key, model, attemptBody, config, budget.signal)
+          response = await this.send(url, entry.key, modelForAttempt, attemptBody, config, budget.signal)
           if (response.ok) {
             responseError = undefined
             break
@@ -582,12 +657,12 @@ export class OllamaCloudAdapter extends LlmAdapter {
               calibratedForAttempt = limit
               if (
                 !contextState.retried
-                && model.transport === 'native'
+                && modelForAttempt.transport === 'native'
                 && requestedNumCtx !== undefined
                 && requestedNumCtx > limit
               ) {
                 contextState.retried = true
-                attemptBody = buildNativeBody(modelOptions, model, config, images, limit)
+                attemptBody = buildNativeBody(modelOptions, modelForAttempt, config, images, limit)
                 this.deps.warn?.(`Ollama Cloud context limit calibrated for ${modelId}: ${limit} tokens`)
                 continue
               }
@@ -603,6 +678,10 @@ export class OllamaCloudAdapter extends LlmAdapter {
           lastError = error
           this.noteBreakerFailure(breakerState, error)
           logAttempt(false, failureCode(error))
+          if (this.canAutoTransportFallback(modelId, config) && this.isTransportFallbackError(error)) {
+            responseFailure = true
+            break
+          }
           const canRotate = keys.some((candidate) => !tried.has(this.keyId(candidate.key)))
           if (this.modelScoped(error)) {
             this.markModelCooldown(
@@ -633,6 +712,15 @@ export class OllamaCloudAdapter extends LlmAdapter {
 
         breakerState.outcome = 'success'
         this.rememberSticky(options, entry)
+        const chunks = modelForAttempt.transport === 'openai-chat'
+          ? parseChatStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs, onRepair)
+          : parseNativeStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs, onRepair)
+        for await (const chunk of chunks) {
+          if (firstChunkAt === undefined) firstChunkAt = this.now()
+          started = true
+          yield chunk
+        }
+        this.rememberWorkingTransport(modelId, modelForAttempt.transport, model.transport, config)
         this.pushTrace({
           at: this.now(),
           provider: options.provider,
@@ -642,14 +730,6 @@ export class OllamaCloudAdapter extends LlmAdapter {
           fallback: isFallback,
           ok: true,
         })
-        const chunks = model.transport === 'openai-chat'
-          ? parseChatStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs, onRepair)
-          : parseNativeStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs, onRepair)
-        for await (const chunk of chunks) {
-          if (firstChunkAt === undefined) firstChunkAt = this.now()
-          started = true
-          yield chunk
-        }
         logAttempt(true)
         return { kind: 'success' }
       } catch (error) {
@@ -730,6 +810,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
       }
     }
     if (!loggedAny) {
+      const transportObserved = transportFallback || modelForAttempt.transport !== model.transport
       record(options.provider, modelId, options.purpose, lastAccount, reason, {
         at: runStartedAt,
         ok: false,
@@ -737,6 +818,12 @@ export class OllamaCloudAdapter extends LlmAdapter {
         error: finalError.code,
         ...(isFallback
           ? { requestedModel, servedModel: modelId, ...(fallbackReason === undefined ? {} : { fallbackReason }) }
+          : {}),
+        ...(transportObserved
+          ? {
+              transportUsed: modelForAttempt.transport,
+              ...(transportFallback ? { transportFallback: true } : {}),
+            }
           : {}),
       })
     }
@@ -756,7 +843,51 @@ export class OllamaCloudAdapter extends LlmAdapter {
       streamed: false,
       eligibleFallback: FALLBACK_ELIGIBLE_CODES.has(finalError.code),
       lastAccount,
+      transportUsed: modelForAttempt.transport,
     }
+  }
+
+  private canAutoTransportFallback(modelId: string, config: ResolvedConfig): boolean {
+    return config.autoTransportFallback && config.modelTransports[modelId] === undefined
+  }
+
+  private preferredTransport(modelId: string, primary: TransportId, config: ResolvedConfig): TransportId {
+    if (!this.canAutoTransportFallback(modelId, config)) return primary
+    const entry = this.transportCache.get(modelId)
+    if (entry === undefined) return primary
+    if (entry.until <= this.now()) {
+      this.transportCache.delete(modelId)
+      return primary
+    }
+    return entry.transport
+  }
+
+  private rememberWorkingTransport(
+    modelId: string,
+    used: TransportId,
+    primary: TransportId,
+    config: ResolvedConfig,
+  ): void {
+    if (!this.canAutoTransportFallback(modelId, config)) return
+    if (used === primary) {
+      this.transportCache.delete(modelId)
+      return
+    }
+    const now = this.now()
+    for (const [id, entry] of this.transportCache) {
+      if (entry.until <= now) this.transportCache.delete(id)
+    }
+    if (!this.transportCache.has(modelId) && this.transportCache.size >= 200) {
+      const oldest = this.transportCache.keys().next().value
+      if (oldest !== undefined) this.transportCache.delete(oldest)
+    }
+    this.transportCache.set(modelId, { transport: used, until: now + TRANSPORT_FALLBACK_TTL_MS })
+  }
+
+  private isTransportFallbackError(error: LlmError): boolean {
+    const status = error.failure?.status
+    if (status !== undefined && TRANSPORT_FALLBACK_STATUSES.has(status)) return true
+    return error.code === 'MALFORMED_RESPONSE'
   }
 
   private rememberSticky(options: GenerateOptions, entry: ResolvedKey): void {
@@ -1046,6 +1177,143 @@ export class OllamaCloudAdapter extends LlmAdapter {
   /** Adaptive health snapshot for one resolved key. */
   healthFor(key: string): AccountHealthSnapshot {
     return this.health.snapshot(this.keyId(key), this.now())
+  }
+
+  /** Active cooldown reasons and remaining times for diagnostics; no keys or labels. */
+  cooldownSummary(now = this.now()): Array<{ reason: string; remainingMs: number }> {
+    const out: Array<{ reason: string; remainingMs: number }> = []
+    for (const [id, entry] of this.cooldowns) {
+      if (entry.until <= now) {
+        this.cooldowns.delete(id)
+        continue
+      }
+      out.push({ reason: entry.reason, remainingMs: Math.max(0, entry.until - now) })
+    }
+    for (const [id, entry] of this.modelCooldowns) {
+      if (entry.until <= now) {
+        this.modelCooldowns.delete(id)
+        continue
+      }
+      out.push({ reason: entry.reason, remainingMs: Math.max(0, entry.until - now) })
+    }
+    return out.sort((left, right) => right.remainingMs - left.remainingMs)
+  }
+
+  /** Minimal live request for one model with sanitized diagnostics. */
+  async pingModel(opts: ModelPingOptions): Promise<ModelPingResult> {
+    const config = this.deps.config()
+    const startedAt = this.now()
+    const baseModel = effectiveModel(opts.modelId, config)
+    const transport = opts.transport ?? this.preferredTransport(opts.modelId, baseModel.transport, config)
+    const model: EffectiveModel = transport === baseModel.transport ? baseModel : { ...baseModel, transport }
+    const budget = createAttemptBudget(this.deps.pingTimeoutMs ?? 15_000)
+    const record: RecordRequestFn = this.deps.recordRequest
+      ?? ((provider, modelId, purpose, account, reason, outcome) =>
+        defaultRecordRequest(provider, modelId, outcome?.at ?? Date.now(), purpose, account, reason, outcome))
+    let httpStatus = 0
+    let ttftMs: number | null = null
+    let accountLabel = 'default'
+    const finish = (ok: boolean, errorSummary?: string, errorCode?: string): ModelPingResult => {
+      const totalMs = Math.max(0, this.now() - startedAt)
+      const summary = errorSummary === undefined ? undefined : sanitizeDiagnosticsText(errorSummary, 300)
+      record(PROVIDER, opts.modelId, 'ping', accountLabel, 'default', {
+        at: startedAt,
+        ok,
+        latencyMs: totalMs,
+        ...(ttftMs === null ? {} : { ttftMs }),
+        ...(errorCode === undefined ? {} : { error: errorCode }),
+        transportUsed: transport,
+        isProbe: true,
+      })
+      return {
+        ok,
+        modelId: opts.modelId,
+        accountLabel: sanitizeDiagnosticsText(accountLabel, 200),
+        transport,
+        ttftMs,
+        totalMs,
+        httpStatus,
+        ...(summary === undefined ? {} : { errorSummary: summary }),
+      }
+    }
+    try {
+      let resolved: readonly ResolvedKey[]
+      try {
+        resolved = this.deps.resolveKeys !== undefined
+          ? await this.deps.resolveKeys(PROVIDER)
+          : [await this.deps.resolveKey(PROVIDER)]
+      } catch (error) {
+        return finish(
+          false,
+          error instanceof Error ? error.message : 'credential unavailable',
+          'CREDENTIAL_ERROR',
+        )
+      }
+      const ordered = orderKeysForModel(resolved, opts.modelId, config.modelAccountRules)
+      const wanted = opts.accountId?.trim()
+      let entry: ResolvedKey | undefined
+      if (wanted !== undefined && wanted !== '') {
+        entry = ordered.find((candidate) => (candidate.label ?? 'default') === wanted)
+        accountLabel = wanted
+        if (entry === undefined) return finish(false, 'unknown account', 'UNKNOWN_ACCOUNT')
+      } else {
+        const pinned = config.activeAccount.trim()
+        if (pinned !== '') {
+          entry = ordered.find((candidate) => (candidate.label ?? 'default') === pinned)
+        }
+        if (entry === undefined) {
+          const available = ordered.filter((candidate) => !this.coolingDown(candidate.key))
+          entry = (available.length > 0 ? available : ordered)[0]
+        }
+        if (entry === undefined) return finish(false, 'no credential configured', 'NO_CREDENTIAL')
+        accountLabel = entry.label ?? 'default'
+      }
+      const modelOptions: GenerateOptions = {
+        provider: PROVIDER,
+        model: opts.modelId,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK' }] }],
+        reasoningEffort: ReasoningEffortId('off'),
+        maxTokens: 16,
+        signal: budget.signal,
+      }
+      const requestedNumCtx = transport === 'native' ? effectiveNumCtx(config, undefined) : undefined
+      const body = transport === 'openai-chat'
+        ? buildChatBody(modelOptions, model, config, undefined)
+        : buildNativeBody(modelOptions, model, config, undefined, requestedNumCtx)
+      const response = await this.send(endpointFor(transport, config), entry.key, model, body, config, budget.signal)
+      httpStatus = response.status
+      if (!response.ok) {
+        let text = ''
+        try {
+          text = await response.text()
+        } catch (error) {
+          bestEffortFailed('ping response text failed', error)
+        }
+        const classified = classifyResponseError(response.status, text, response.headers)
+        return finish(false, classified.message, failureCode(classified))
+      }
+      const chunks = transport === 'openai-chat'
+        ? parseChatStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs)
+        : parseNativeStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs)
+      for await (const _chunk of chunks) {
+        if (ttftMs === null) ttftMs = Math.max(0, this.now() - startedAt)
+      }
+      return finish(true)
+    } catch (error) {
+      const classified = budget.timedOut
+        ? new LlmError('Ollama Cloud ping timed out', 'TIMEOUT', { cause: error })
+        : error instanceof LlmError
+          ? error
+          : new LlmError(
+              error instanceof Error ? redactText(error.message) : 'Ollama Cloud ping failed',
+              'TRANSPORT',
+              { cause: error },
+            )
+      if (classified.failure?.status !== undefined) httpStatus = classified.failure.status
+      return finish(false, classified.message, failureCode(classified))
+    } finally {
+      budget.dispose()
+    }
   }
 
   /** Lightweight diagnostic probe for all accounts (or one) with no key leakage. */

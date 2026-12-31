@@ -7,6 +7,7 @@ import test from 'node:test'
 import {
   compactRequestLog,
   flushRequestLog,
+  readRecentRequests,
   readRequestHeatmap,
   recordRequest,
   requestLogPath,
@@ -180,6 +181,48 @@ test('writes the request log with restrictive permissions (#152)', async () => {
     await flushRequestLog()
     const info = await stat(requestLogPath())
     assert.equal(info.mode & 0o777, 0o600)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true }).catch((err: unknown) => { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err })
+  }
+})
+
+test('probe requests carry isProbe and stay out of heatmap analytics (#208, #209)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-ollama-log-probe-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const at = new Date(2026, 0, 5, 14, 30).getTime()
+  try {
+    recordRequest('ollama-cloud', 'm', at, undefined, 'default', 'default', {
+      ok: true,
+      latencyMs: 50,
+      ttftMs: 20,
+      transportUsed: 'openai-chat',
+      transportFallback: true,
+      toolsDroppedCount: 3,
+    })
+    recordRequest('ollama-cloud', 'm', at + 1, 'ping', 'default', 'default', {
+      ok: false,
+      latencyMs: 10,
+      error: 'HTTP_503',
+      isProbe: true,
+    })
+    await flushRequestLog()
+    const heatmap = await readRequestHeatmap(7, at + 200_000)
+    assert.equal(heatmap.total, 1)
+    const recent = await readRecentRequests(10)
+    assert.equal(recent.length, 2)
+    assert.equal(recent[0]?.toolsDroppedCount, 3)
+    assert.equal(recent[0]?.ttftMs, 20)
+    assert.equal(recent[1]?.error, 'HTTP_503')
+    const lines = (await readFile(requestLogPath(), 'utf8')).trim().split('\n')
+    const first = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>
+    assert.equal(first.transportUsed, 'openai-chat')
+    assert.equal(first.transportFallback, true)
+    assert.equal(first.toolsDroppedCount, 3)
+    const second = JSON.parse(lines[1] ?? '{}') as Record<string, unknown>
+    assert.equal(second.isProbe, true)
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous

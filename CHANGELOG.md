@@ -1,3 +1,22 @@
+## 0.1.50 (2026-12-29)
+
+### Added
+- Automatic transport fallback: `autoTransportFallback` (default `false`) retries once on the other wire transport before streaming on 500/502/422 or `MALFORMED_RESPONSE` for inherited transports, records `transportUsed` / `transportFallback` in the request log, warns once, and caches the working `(model, transport)` pair for 30 minutes; explicit per-model transports are respected and 401/429 and mid-stream failures never switch (#206).
+- Model ping: `POST /dsh-ollama/models/ping` sends a minimal request (`max_tokens: 16`, reasoning off, 15 s timeout) with single-flight and a 3-second per-model rate limit, returning sanitized `accountLabel`, `transport`, `ttftMs`, `totalMs`, `httpStatus` and `errorSummary`; `/ollama ping <model>` and the Models-card **Test** button render inline results, and ping log entries carry `isProbe: true` while heatmaps exclude probes (#208).
+- Sanitized diagnostics bundle: `GET /dsh-ollama/diagnostics`, `/ollama diag` and **Copy diagnostics** return an allowlisted ≤32 KiB report with versions, config summary, health/circuit, cooldown reasons/remaining time, catalog-cache age/count and the last 10 request metadata rows (`at`, `model`, `ok`, `error`, `ttftMs`, `toolsDroppedCount`), double-sanitized for tokens, headers, paths and private IPs; clipboard fallback uses a selectable textarea (#209).
+- Config portability: `GET /dsh-ollama/config/export` and `POST /dsh-ollama/config/import` (`dryRun`, diff, warnings, apply) move an explicit allowlist (`modelOverrides`, `accountRules`, `accountLabels`, `pinnedModels`, `hiddenModels`, `fallbackChains`, future sections, `showSidebarQuota`, `defaultTransport`) with no API keys, tokens or local paths; import maps account rules by existing labels, validates URLs with `checkEndpoint`, drops unknown/secret fields, rejects `__proto__`/`constructor`/`prototype`, and enforces 128 KiB. Settings gains Export/Import UI with dry-run preview (#202).
+
+### UI/Settings
+- Models card gains inline **Test** per model; Settings adds **Config portability** and **Diagnostics** cards; Timeouts & protection exposes `autoTransportFallback`; EN/ZH labels added.
+
+### Security
+- Config export/import and diagnostics use strict allowlists; import and diagnostics are covered by write/read route guards and SSRF/prototype/size validation; ping is a rate-limited write route; request-log gains `transportUsed`, `transportFallback`, `isProbe` and `toolsDroppedCount` metadata.
+
+### Fixed
+- Audit fixes: ping error summaries use the diagnostics sanitizer and log structured error codes, and respect the pinned `activeAccount` (#232); transport fallback passes the attempt model to `send()` so the `Accept` header matches the actual transport and protocol failures no longer cool/rotate accounts, with success routing trace recorded only after the stream completes (#238, #233); diagnostics ignores out-of-range request timestamps, formats safely and masks private/loopback/link-local IPv6 addresses (#237); config import validates `exportedAt`/`pluginVersion` types and skips data sections during URL scanning (#234); ping host-verification coverage and 0.1.50 rate-guard/limit docs updated (#235, #236).
+
+326 tests.
+
 ## 0.1.49 (2026-12-29)
 
 ### Added

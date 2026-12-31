@@ -17,6 +17,7 @@ export interface PublicConfig {
   maxConcurrentPerAccount: number
   queueTimeoutMs: number
   circuitBreakerEnabled: boolean
+  autoTransportFallback: boolean
   circuitBreakerFailureThreshold: number
   circuitBreakerWindowMs: number
   circuitBreakerOpenMs: number
@@ -428,4 +429,104 @@ export function fetchAnalytics(days = 30): Promise<AnalyticsReport> {
 
 export function testConnection(model: string): Promise<TestResult> {
   return call('/dsh-ollama/test', { method: 'POST', body: JSON.stringify({ model }) })
+}
+
+export interface ModelPingResult {
+  ok: boolean
+  modelId: string
+  accountLabel: string
+  transport: TransportId
+  ttftMs: number | null
+  totalMs: number
+  httpStatus: number
+  errorSummary?: string
+}
+
+export function pingModel(
+  modelId: string,
+  options?: { accountId?: string; transport?: TransportId },
+): Promise<ModelPingResult> {
+  return call('/dsh-ollama/models/ping', {
+    method: 'POST',
+    body: JSON.stringify({
+      modelId,
+      ...(options?.accountId === undefined ? {} : { accountId: options.accountId }),
+      ...(options?.transport === undefined ? {} : { transport: options.transport }),
+    }),
+  })
+}
+
+export interface PortableConfigExport {
+  schemaVersion: 1
+  exportedAt: string
+  pluginVersion: string
+  modelOverrides: Record<string, unknown>
+  accountRules: Array<{ pattern: string; account: string }>
+  accountLabels: string[]
+  pinnedModels: string[]
+  hiddenModels: string[]
+  fallbackChains: Array<{ pattern: string; fallbacks: string[]; enabled?: boolean }>
+  profiles: unknown[]
+  toolPriorityPatterns: string[]
+  toolExcludePatterns: string[]
+  budgetGuardrails: Record<string, unknown>
+  showSidebarQuota: boolean
+  defaultTransport: TransportId
+}
+
+export interface PortableImportChange {
+  field: string
+  before: unknown
+  after: unknown
+}
+
+export interface PortableImportResult {
+  ok: boolean
+  dryRun: boolean
+  applied?: boolean
+  changes: PortableImportChange[]
+  warnings: string[]
+}
+
+export function exportConfig(): Promise<PortableConfigExport> {
+  return call('/dsh-ollama/config/export')
+}
+
+export function importConfig(document: unknown, dryRun: boolean): Promise<PortableImportResult> {
+  return call('/dsh-ollama/config/import', {
+    method: 'POST',
+    body: JSON.stringify({ dryRun, document }),
+  })
+}
+
+export interface DiagnosticsReport {
+  generatedAt: string
+  pluginVersion: string
+  nodeVersion: string
+  platform: string
+  dshHostVersion: string | null
+  defaultTransport: string
+  showSidebarQuota: boolean
+  accountCount: number
+  accountRulesCount: number
+  modelOverridesCount: number
+  health: {
+    ok: boolean
+    circuit: { state?: string; consecutiveFailures?: number; openUntil?: number | null; retryAfterSec?: number }
+  }
+  cooldowns: Array<{ reason: string; remainingMs: number }>
+  catalogCache: { ageMs: number; modelCount: number } | null
+  recentRequests: Array<{
+    at: number
+    model: string
+    ok?: boolean
+    error?: string
+    ttftMs?: number
+    toolsDroppedCount: number
+  }>
+  markdown: string
+}
+
+export function fetchDiagnostics(): Promise<DiagnosticsReport> {
+  return call('/dsh-ollama/diagnostics')
 }

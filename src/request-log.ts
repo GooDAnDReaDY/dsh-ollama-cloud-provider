@@ -21,6 +21,19 @@ export interface RequestOutcome {
   fallbackReason?: string
   repairedToolCalls?: number
   calibratedContextWindow?: number
+  transportUsed?: string
+  transportFallback?: boolean
+  isProbe?: boolean
+  toolsDroppedCount?: number
+}
+
+export interface RecentRequestEntry {
+  at: number
+  model: string
+  ok?: boolean
+  error?: string
+  ttftMs?: number
+  toolsDroppedCount: number
 }
 
 export interface ModelRequestHeatmap {
@@ -96,6 +109,12 @@ export function recordRequest(
           ...(outcome.calibratedContextWindow === undefined
             ? {}
             : { calibratedContextWindow: outcome.calibratedContextWindow }),
+          ...(outcome.transportUsed === undefined ? {} : { transportUsed: outcome.transportUsed }),
+          ...(outcome.transportFallback === undefined ? {} : { transportFallback: outcome.transportFallback }),
+          ...(outcome.isProbe === undefined ? {} : { isProbe: outcome.isProbe }),
+          ...(outcome.toolsDroppedCount === undefined || outcome.toolsDroppedCount <= 0
+            ? {}
+            : { toolsDroppedCount: outcome.toolsDroppedCount }),
         }),
   })}\n`
   queue = queue.then(async () => {
@@ -114,6 +133,47 @@ export function recordRequest(
       bestEffortFailed('request log append failed', error)
     }
   })
+}
+
+/** Latest request metadata for diagnostics, restricted to allowlisted fields. */
+export async function readRecentRequests(limit = 10): Promise<RecentRequestEntry[]> {
+  const kept = Math.max(1, Math.min(50, Math.trunc(limit)))
+  let text: string
+  try {
+    text = await readFile(requestLogPath(), 'utf8')
+  } catch {
+    return []
+  }
+  const entries: RecentRequestEntry[] = []
+  for (const line of text.split('\n')) {
+    if (line === '') continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+    const record = parsed as Record<string, unknown>
+    const at = record.at
+    const model = record.model
+    if (typeof at !== 'number' || !Number.isFinite(at)) continue
+    if (Number.isNaN(new Date(at).getTime())) continue
+    if (typeof model !== 'string' || model === '') continue
+    const ttft = record.ttftMs
+    const dropped = record.toolsDroppedCount
+    entries.push({
+      at,
+      model,
+      ...(typeof record.ok === 'boolean' ? { ok: record.ok } : {}),
+      ...(typeof record.error === 'string' && record.error !== '' ? { error: record.error } : {}),
+      ...(typeof ttft === 'number' && Number.isFinite(ttft) && ttft >= 0 ? { ttftMs: ttft } : {}),
+      toolsDroppedCount: typeof dropped === 'number' && Number.isFinite(dropped) && dropped > 0
+        ? Math.trunc(dropped)
+        : 0,
+    })
+  }
+  return entries.slice(-kept)
 }
 
 /** Await pending appends (tests and shutdown). */
@@ -189,6 +249,7 @@ export async function readRequestHeatmap(days: number, now = Date.now()): Promis
       ? (parsed as { purpose: string }).purpose
       : ''
     if (purpose === 'session-title' || purpose === 'compaction') continue
+    if ((parsed as { isProbe?: unknown }).isProbe === true) continue
     const provider = typeof (parsed as { provider?: unknown }).provider === 'string'
       ? (parsed as { provider: string }).provider
       : ''

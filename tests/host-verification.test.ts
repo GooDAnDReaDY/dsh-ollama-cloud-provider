@@ -204,3 +204,67 @@ test('probe route rejects a foreign Origin or non-local Host (#191 AC-3)', async
   await probe(request({ host: '198.51.100.50:3080', origin: 'http://198.51.100.50:3080' }), remoteHost)
   assert.equal(remoteHost.statusCode, 403)
 })
+
+test('config import rejects foreign Origin and diagnostics rejects foreign Host (#202 AC-4, #209 AC-3)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = { get: () => undefined, effect: (fn: () => () => void) => { fn(); return () => {} } } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const config = resolveConfig({ apiKey: 'k' })
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter: {
+      listModels: async () => [],
+      accountHealth: () => undefined,
+      routingTrace: () => [],
+      stream: async function* () { yield { type: 'finish', reason: { kind: 'stop' } } },
+    },
+    pool: { resolveAll: async () => [], resolve: async () => { throw new Error('missing') } },
+    usage: { read: async () => undefined, usage: async () => undefined, clear: () => {} },
+    verifyHost: async () => true,
+  } as never)
+
+  const importRoute = routes.get('/dsh-ollama/config/import')
+  assert.ok(importRoute !== undefined)
+  const foreign = response()
+  await importRoute({
+    method: 'POST',
+    headers: {
+      host: '127.0.0.1:3080',
+      origin: 'http://evil.example',
+      'content-type': 'application/json',
+    },
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {
+      yield Buffer.from('{"dryRun":true,"document":{"schemaVersion":1}}')
+    },
+  }, foreign)
+  assert.equal(foreign.statusCode, 403)
+
+  const diagnostics = routes.get('/dsh-ollama/diagnostics')
+  assert.ok(diagnostics !== undefined)
+  const evilHost = response()
+  await diagnostics({ method: 'GET', headers: { host: 'evil.com' }, socket: { remoteAddress: '127.0.0.1' } }, evilHost)
+  assert.equal(evilHost.statusCode, 403)
+
+  const pingRoute = routes.get('/dsh-ollama/models/ping')
+  assert.ok(pingRoute !== undefined)
+  const pingRequest = (headers: Record<string, string>): unknown => ({
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {
+      yield Buffer.from('{"modelId":"deepseek-v3.2"}')
+    },
+  })
+  const pingForeign = response()
+  await pingRoute(pingRequest({ host: '127.0.0.1:3080', origin: 'http://evil.example' }), pingForeign)
+  assert.equal(pingForeign.statusCode, 403)
+  const pingNonLocal = response()
+  await pingRoute(pingRequest({ host: 'evil.com', origin: 'http://evil.com' }), pingNonLocal)
+  assert.equal(pingNonLocal.statusCode, 403)
+})

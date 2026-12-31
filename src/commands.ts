@@ -6,6 +6,7 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { OllamaCloudAdapter } from './adapter.ts'
 import { effectiveModel } from './catalog.ts'
 import type { ResolvedConfig } from './config.ts'
+import { collectDiagnostics } from './diagnostics.ts'
 import type { KeyPool, ResolvedKey } from './credentials.ts'
 import { formatUsd, priceFor } from './pricing.ts'
 import { PROVIDER } from './provider-ids.ts'
@@ -172,8 +173,8 @@ async function statusText(deps: CommandDeps): Promise<string> {
 export function applyCommands(ctx: Context, deps: CommandDeps): void {
   ctx.commands.register({
     name: 'ollama',
-    description: 'Ollama Cloud status, balance, accounts, models and rules',
-    input: { hint: 'status | usage | balance | accounts | models | rules | test [model]' },
+    description: 'Ollama Cloud status, balance, accounts, models, rules, ping and diagnostics',
+    input: { hint: 'status | usage | balance | accounts | models | rules | test [model] | ping <model> | diag' },
     handler: async (invocation) => {
       const raw = invocation.rawInput.trim()
       const parts = raw === '' ? ['status'] : raw.split(/\s+/)
@@ -201,10 +202,34 @@ export function applyCommands(ctx: Context, deps: CommandDeps): void {
             ? { kind: 'success', text: result.text }
             : { kind: 'error', text: result.text }
         }
+        case 'ping': {
+          const modelId = arg.trim()
+          if (modelId === '') {
+            return { kind: 'error', text: 'Usage: /ollama ping <modelId>' }
+          }
+          if (typeof deps.adapter.pingModel !== 'function') {
+            return { kind: 'error', text: 'Model ping is unavailable.' }
+          }
+          const result = await deps.adapter.pingModel({ modelId })
+          if (result.ok) {
+            return {
+              kind: 'success',
+              text: `OK · ${result.modelId} · ${result.accountLabel} · ${result.transport} · TTFT ${result.ttftMs ?? 0}ms · total ${result.totalMs}ms`,
+            }
+          }
+          return {
+            kind: 'error',
+            text: `FAIL · ${result.modelId} · ${result.accountLabel} · ${result.transport} · HTTP ${result.httpStatus} · ${result.errorSummary ?? 'request failed'}`,
+          }
+        }
+        case 'diag': {
+          const report = await collectDiagnostics(deps.config(), deps.adapter)
+          return { kind: 'success', text: report.markdown }
+        }
         default:
           return {
             kind: 'error',
-            text: `Unknown /ollama argument "${verb}". Use status, usage, balance, accounts, models, rules, or test [model].`,
+            text: `Unknown /ollama argument "${verb}". Use status, usage, balance, accounts, models, rules, test [model], ping <model>, or diag.`,
           }
       }
     },

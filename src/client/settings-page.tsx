@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ChangeEvent, ReactNode } from 'react'
 
 import { quotaBars, windowRows, worstUsedPercent } from '../quota-model.ts'
 import {
   clearKey,
   discoverModels,
+  exportConfig,
+  fetchDiagnostics,
   fetchServiceStatus,
   fetchState,
+  importConfig,
+  pingModel,
   probeAccounts,
   refreshModels,
   refreshState,
@@ -17,7 +21,9 @@ import {
   type AccountProbeRow,
   type DiscoveryResult,
   type HostState,
+  type ModelPingResult,
   type ModelRow,
+  type PortableImportChange,
   type ServiceStatus,
   type TestResult,
   type TransportId,
@@ -32,6 +38,16 @@ import { PluginUpdateCard } from './update-card.tsx'
 import { UsageBars } from './usage-bars.tsx'
 
 let manualRowSeq = 0
+
+async function readFileText(file: File): Promise<string> {
+  if (typeof file.text === 'function') return file.text()
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.onerror = () => reject(new Error('could not read file'))
+    reader.readAsText(file)
+  })
+}
 
 function nextManualUid(): string {
   manualRowSeq += 1
@@ -48,10 +64,28 @@ export function ModelEntry(props: {
   onDrop?: () => void
   onDragEnd?: () => void
   onEdit?: () => void
+  onPing?: () => void
+  pinging?: boolean
+  pingResult?: ModelPingResult | null
   dragging?: boolean
   t: (key: string) => string
 }): ReactNode {
-  const { model, visible, transport, onVisible, onTransport, onDragStart, onDrop, onDragEnd, onEdit, dragging, t } = props
+  const {
+    model,
+    visible,
+    transport,
+    onVisible,
+    onTransport,
+    onDragStart,
+    onDrop,
+    onDragEnd,
+    onEdit,
+    onPing,
+    pinging = false,
+    pingResult = null,
+    dragging,
+    t,
+  } = props
   return (
     <div
       className={`ocl-model${dragging === true ? ' ocl-dragging' : ''}`}
@@ -82,6 +116,9 @@ export function ModelEntry(props: {
           : null}
         {model.available ? null : <span className="ocl-badge ocl-badge-warn"> {t('unavailable')}</span>}
       </span>
+      <button type="button" className="ocl-button" disabled={pinging} onClick={onPing}>
+        {pinging ? t('pingingModel') : t('pingModel')}
+      </button>
       <button type="button" className="ocl-button" onClick={onEdit}>{t('edit')}</button>
       <select
         className="ocl-select"
@@ -93,6 +130,13 @@ export function ModelEntry(props: {
         <option value="native">native</option>
         <option value="openai-chat">openai-chat</option>
       </select>
+      {pingResult === null ? null : (
+        <span className={`ocl-hint${pingResult.ok ? ' ocl-notice' : ' ocl-error'}`} role="status">
+          {pingResult.ok
+            ? `OK · ${pingResult.accountLabel} · ${pingResult.transport} · TTFT ${pingResult.ttftMs ?? 0}ms · ${pingResult.totalMs}ms`
+            : `FAIL · HTTP ${pingResult.httpStatus} · ${pingResult.errorSummary ?? t('failed')}`}
+        </span>
+      )}
     </div>
   )
 }
@@ -132,6 +176,17 @@ export function OllamaCloudSettingsPage(props: {
   const [probeRows, setProbeRows] = useState<AccountProbeRow[] | null>(null)
   const [probing, setProbing] = useState(false)
   const [probeError, setProbeError] = useState<string | null>(null)
+  const [pingingModels, setPingingModels] = useState<Record<string, boolean>>({})
+  const [pingResults, setPingResults] = useState<Record<string, ModelPingResult>>({})
+  const [diagnosticsText, setDiagnosticsText] = useState<string | null>(null)
+  const [diagnosticsNotice, setDiagnosticsNotice] = useState<string | null>(null)
+  const [exportText, setExportText] = useState<string | null>(null)
+  const [importChanges, setImportChanges] = useState<PortableImportChange[]>([])
+  const [importWarnings, setImportWarnings] = useState<string[]>([])
+  const [importPreviewDoc, setImportPreviewDoc] = useState<unknown>(null)
+  const [importBusy, setImportBusy] = useState(false)
+  const [importError, setImportError] = useState<string | null>(null)
+  const importInput = useRef<HTMLInputElement | null>(null)
 
   const load = useCallback(async (preserveDraft = false) => {
     setLoading(true)
@@ -228,6 +283,134 @@ export function OllamaCloudSettingsPage(props: {
       setError(caught instanceof Error ? caught.message : t('failed'))
     }
   }, [refresh, t])
+
+  const handlePingModel = useCallback(async (modelId: string) => {
+    setPingingModels((current) => ({ ...current, [modelId]: true }))
+    try {
+      const result = await pingModel(modelId)
+      setPingResults((current) => ({ ...current, [modelId]: result }))
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : t('failed')
+      setPingResults((current) => ({
+        ...current,
+        [modelId]: {
+          ok: false,
+          modelId,
+          accountLabel: '',
+          transport: 'native',
+          ttftMs: null,
+          totalMs: 0,
+          httpStatus: 0,
+          errorSummary: message,
+        },
+      }))
+    } finally {
+      setPingingModels((current) => {
+        const next = { ...current }
+        delete next[modelId]
+        return next
+      })
+    }
+  }, [t])
+
+  const handleExportConfig = useCallback(async () => {
+    setImportError(null)
+    try {
+      const documentValue = await exportConfig()
+      const text = JSON.stringify(documentValue, null, 2)
+      setExportText(text)
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try {
+          const blob = new Blob([text], { type: 'application/json' })
+          const url = URL.createObjectURL(blob)
+          const anchor = window.document.createElement('a')
+          anchor.href = url
+          anchor.download = 'dsh-ollama-config.json'
+          anchor.click()
+          URL.revokeObjectURL(url)
+        } catch (downloadError) {
+          setImportError(downloadError instanceof Error ? downloadError.message : t('exportFailed'))
+          return
+        }
+      }
+      setNotice(t('configExported'))
+    } catch (caught) {
+      setImportError(caught instanceof Error ? caught.message : t('exportFailed'))
+    }
+  }, [t])
+
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (file === undefined) return
+    if (file.size > 128 * 1024) {
+      setImportError(t('importTooLarge'))
+      return
+    }
+    setImportBusy(true)
+    setImportError(null)
+    setImportChanges([])
+    setImportWarnings([])
+    setImportPreviewDoc(null)
+    try {
+      const text = await readFileText(file)
+      const parsed: unknown = JSON.parse(text)
+      const result = await importConfig(parsed, true)
+      setImportChanges(result.changes)
+      setImportWarnings(result.warnings)
+      setImportPreviewDoc(parsed)
+    } catch (caught) {
+      setImportError(caught instanceof Error ? caught.message : t('importFailed'))
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const handleApplyImport = useCallback(async () => {
+    if (importPreviewDoc === null) return
+    setImportBusy(true)
+    setImportError(null)
+    try {
+      const result = await importConfig(importPreviewDoc, false)
+      setImportWarnings(result.warnings)
+      setImportChanges([])
+      setImportPreviewDoc(null)
+      setNotice(t('configImported'))
+      await load()
+    } catch (caught) {
+      setImportError(caught instanceof Error ? caught.message : t('importFailed'))
+    } finally {
+      setImportBusy(false)
+    }
+  }, [importPreviewDoc, load, t])
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    setDiagnosticsNotice(null)
+    try {
+      const report = await fetchDiagnostics()
+      const text = report.markdown !== '' ? report.markdown : JSON.stringify(report, null, 2)
+      let copied = false
+      try {
+        if (typeof navigator !== 'undefined'
+          && navigator.clipboard !== undefined
+          && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(text)
+          copied = true
+        }
+      } catch (clipboardError) {
+        copied = false
+      }
+      if (copied) {
+        setDiagnosticsText(null)
+        setDiagnosticsNotice(t('diagnosticsCopied'))
+      } else {
+        setDiagnosticsText(text)
+        setDiagnosticsNotice(t('diagnosticsSelect'))
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : t('failed'))
+    }
+  }, [t])
 
   const reloadModels = useCallback(async () => {
     try {
@@ -922,6 +1105,9 @@ export function OllamaCloudSettingsPage(props: {
                       }}
                       onDragEnd={() => setDragId(null)}
                       onEdit={() => setEditingModel(model.id)}
+                      onPing={() => { void handlePingModel(model.id) }}
+                      pinging={pingingModels[model.id] === true}
+                      pingResult={pingResults[model.id] ?? null}
                       onVisible={(visible) => toggleModel(model.id, visible)}
                       onTransport={(transport) => {
                         const next = { ...draft.modelTransports }
@@ -1056,6 +1242,15 @@ export function OllamaCloudSettingsPage(props: {
           />
           <span>{t('circuitBreakerEnabled')}</span>
         </label>
+        <label className="ocl-row">
+          <input
+            type="checkbox"
+            checked={draft.autoTransportFallback}
+            onChange={(event) => update({ autoTransportFallback: event.target.checked })}
+          />
+          <span>{t('autoTransportFallback')}</span>
+        </label>
+        <p className="ocl-hint">{t('autoTransportFallbackHint')}</p>
       </details>
 
       <details className="ocl-card" open={discoverOpen} onToggle={(event) => setDiscoverOpenOverride(event.currentTarget.open)}>
@@ -1114,6 +1309,92 @@ export function OllamaCloudSettingsPage(props: {
           <span>{t('showSidebarQuota')}</span>
         </label>
         <p className="ocl-hint">{t('showSidebarQuotaHint')}</p>
+      </details>
+
+      <details className="ocl-card">
+        <summary className="ocl-card-title">{t('portability')}</summary>
+        <p className="ocl-hint">{t('portabilityHint')}</p>
+        <div className="ocl-row">
+          <button type="button" className="ocl-button" onClick={() => { void handleExportConfig() }}>
+            {t('exportConfig')}
+          </button>
+          <button
+            type="button"
+            className="ocl-button"
+            disabled={importBusy}
+            onClick={() => importInput.current?.click()}
+          >
+            {t('importConfig')}
+          </button>
+          <input
+            ref={importInput}
+            type="file"
+            accept="application/json,.json"
+            aria-label={t('importConfig')}
+            style={{ display: 'none' }}
+            onChange={(event) => { void handleImportFile(event) }}
+          />
+        </div>
+        {importError === null ? null : <p className="ocl-error" role="alert">{importError}</p>}
+        {exportText === null ? null : (
+          <textarea
+            className="ocl-input"
+            readOnly
+            rows={4}
+            aria-label={t('exportedConfig')}
+            value={exportText}
+          />
+        )}
+        {importChanges.length === 0 ? null : (
+          <div className="ocl-model-section">
+            <p className="ocl-hint">{t('importChanges')}</p>
+            <ul>
+              {importChanges.map((change) => (
+                <li key={change.field}>{change.field}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {importWarnings.length === 0 ? null : (
+          <div className="ocl-model-section">
+            <p className="ocl-hint">{t('importWarnings')}</p>
+            <ul>
+              {importWarnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {importPreviewDoc === null ? null : (
+          <button
+            type="button"
+            className="ocl-button ocl-button-primary"
+            disabled={importBusy}
+            onClick={() => { void handleApplyImport() }}
+          >
+            {t('importApply')}
+          </button>
+        )}
+      </details>
+
+      <details className="ocl-card">
+        <summary className="ocl-card-title">{t('diagnostics')}</summary>
+        <p className="ocl-hint">{t('diagnosticsHint')}</p>
+        <div className="ocl-row">
+          <button type="button" className="ocl-button" onClick={() => { void handleCopyDiagnostics() }}>
+            {t('copyDiagnostics')}
+          </button>
+          {diagnosticsNotice === null ? null : <span className="ocl-hint" role="status">{diagnosticsNotice}</span>}
+        </div>
+        {diagnosticsText === null ? null : (
+          <textarea
+            className="ocl-input"
+            readOnly
+            rows={6}
+            aria-label={t('diagnostics')}
+            value={diagnosticsText}
+          />
+        )}
       </details>
 
       <PluginUpdateCard t={t} />

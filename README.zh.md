@@ -90,12 +90,16 @@ graph LR
 - **模型回退链**：`fallbackChains`（`pattern → fallbacks`）仅在开始流式输出前、主模型所有账号耗尽时（429/503/504/408、模型配额、不支持的模型）切换下一个模型；每回合最多 3 次、去重、跳过不支持图像/工具的模型，请求日志记录 `requestedModel`/`servedModel`/`fallbackReason`（#189）。
 - **账号诊断**：`POST /dsh-ollama/accounts/probe` 以受限并发和 8 秒超时检查全部密钥，不返回密钥或原始响应头，并驱动设置页的「检查全部账号」结果；`POST /dsh-ollama/cooldowns/reset` 支持 `{ accountId }` 单账号重置（#191）。
 - **上下文自动校准**：识别上下文超限错误、提取实际上限并作为 `calibratedContextWindow` 缓存 7 天，在响应前做一次安全的 `num_ctx` 降级重试；绝不裁剪消息，提示词过长时返回明确错误（#204）。
+- **自动传输回退**：可选 `autoTransportFallback` 在流式输出前遇到 500/502/422 或 `MALFORMED_RESPONSE` 时自动在另一传输上重试一次，请求日志记录 `transportUsed`/`transportFallback`；成功的 `(model, transport)` 组合缓存 30 分钟，显式单模型传输不会被覆盖（#206）。
+- **模型探测**：`POST /dsh-ollama/models/ping`、`/ollama ping <model>` 与模型列表中的 **Test** 按钮发送最小请求（`max_tokens: 16`、关闭推理、15 秒超时），按模型单飞并限流 3 秒，返回 `accountLabel`、`transport`、`ttftMs`、`totalMs`、`httpStatus` 与脱敏错误；请求日志标记 `isProbe: true` 且不计入热力图（#208）。
+- **净化诊断包**：`GET /dsh-ollama/diagnostics`、`/ollama diag` 与 **复制诊断** 生成白名单 ≤32 KiB 报告，包含版本、运行时/断路器/冷却/缓存状态与最近 10 条请求元数据，并对令牌、请求头、本地路径和私有 IP 做双重脱敏（#209）。
+- **配置导入导出**：`GET /dsh-ollama/config/export` 与 `POST /dsh-ollama/config/import`（支持 `dryRun` 预演）导出/导入白名单 JSON，不包含任何 API 密钥、令牌或本地路径；导入按现有账号标签映射 `accountRules`，通过 SSRF 校验 URL，丢弃密钥与未知字段，拒绝 `__proto__`/`constructor`/`prototype`，限制 128 KiB（#202）。
 - **成本透明估算**：依据官方发布的价目表（包含闲时优惠折扣）进行费用估算，支持按模型覆盖价格。
 - **Web UI 与交互卡片**：
   - **设置 → Ollama Cloud**：密钥配置、余额显示、账号池管理、模型白名单与协议切换。
   - **侧边栏配额指示卡片**：环形展示最高额度窗口（默认关闭且不产生后台轮询；可在名称旁显示 `planLabel`，例如 `PRO`）。
   - **中央用量分析面板**：支出窗口、请求热力图与用量走势。
-- **`/ollama` 快捷指令**：快速查询状态、额度、余额、账号列表与执行联通性测试。
+- **`/ollama` 快捷指令**：快速查询状态、额度、余额、账号列表、执行联通性测试、单模型探测 `ping <model>` 与诊断 `diag`。
 - **一键热更新**：在 DSH 设置页直接检测 npm 最新版本并快速安装更新；通过 `DSH_PROFILE_DIR`、`DSH_HOME` 或 `~/.dsh` 解析目标配置文件，名称与目录冲突时拒绝安装。
 
 ## Requirements / 系统要求
@@ -109,9 +113,9 @@ graph LR
 从 registry 安装已发布版本：
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.49
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.50
 # DSH 桌面端：
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.49
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 ```
 
 安装完成后重启 dsh 或 DSH 桌面端，在模型列表中选择 **Ollama Cloud** 即可。
@@ -140,6 +144,7 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.49
     apiKeyEnv: OLLAMA_API_KEY      # 环境变量名或 DSH 凭据名
     # apiKey: ...                  # 仅本地调试，严禁提交代码库
     transport: native              # native | openai-chat
+    autoTransportFallback: false   # 响应前在另一传输上重试一次
     requestTimeoutMs: 300000
     streamIdleTimeoutMs: 300000
     visibleModels: []
@@ -181,6 +186,7 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.49
 | `maxConcurrentPerAccount` | `0`（关闭） |
 | `queueTimeoutMs` | `15000` |
 | `circuitBreakerEnabled` | `true` |
+| `autoTransportFallback` | `false` |
 | `circuitBreakerFailureThreshold` | `5` |
 | `circuitBreakerWindowMs` | `60000` |
 | `circuitBreakerOpenMs` | `30000` |
@@ -249,7 +255,7 @@ modelAccountRules:
 
 ## 界面与视觉验收
 
-DSH Desktop（浅色主题）中的 Ollama Cloud 设置与用量面板：账号诊断、路由策略与模型回退链。
+DSH Desktop（浅色主题）中 Ollama Cloud 设置页的两个滚动位置：模型卡片中的 **Test** 操作、自动传输回退、配置导入/导出和脱敏诊断。
 
 ![Ollama Cloud 设置](media/visual-verification.png)
 
@@ -263,14 +269,18 @@ DSH Desktop（浅色主题）中的 Ollama Cloud 设置与用量面板：账号�
 - **模型→账号规则** — glob 规则。
 - **路由** — 会话粘性与 ordered/adaptive 路由策略。
 - **回退链** — 可启用的有序模型回退规则。
-- **模型** — 搜索、刷新目录、隐藏模型、每模型传输（或继承默认传输）、价格/上下文/能力。
+- **模型** — 搜索、刷新目录、隐藏模型、每模型传输（或继承默认传输）、价格/上下文/能力，并可 **Test** 单模型（显示 TTFT/总耗时与脱敏错误）。
 - **手动目录条目** — 添加目录中不存在的模型。
 - **生成默认值** — 采样与输出限制。
 - **连接** — 基础地址、超时、输出上限、上下文覆盖。
-- **超时与保护** — 首块/空闲/最大尝试超时、每账号并发限制与排队超时、断路器设置。
+- **超时与保护** — 首块/空闲/最大尝试超时、每账号并发限制与排队超时、断路器与自动传输回退。
 - **发现** — 使用一次性密钥探测未保存的端点。
 - **侧边栏** — 显示/隐藏配额卡片与计划标签。
+- **配置导入导出** — **Export** 导出白名单 JSON；**Import** 先预演差异与警告再应用，文件不含密钥。
+- **诊断** — **Copy diagnostics** 复制净化 Markdown 报告；剪贴板不可用时显示可选择的文本框。
 - **插件更新** — 当前/最新版本与立即更新。
+
+宿主还提供 `/dsh-ollama/config/export`、`/config/import`、`/models/ping` 与 `/diagnostics`：导出/诊断受只读 Host/Origin 保护并采用白名单脱敏；导入使用完整写保护且限制 128 KiB；模型探测按模型单飞、限流 3 秒、超时 15 秒。
 
 ## 常用指令
 
@@ -282,6 +292,8 @@ DSH Desktop（浅色主题）中的 Ollama Cloud 设置与用量面板：账号�
 /ollama models            # 模型目录与参数能力
 /ollama rules             # 模型到账号规则
 /ollama test [model]      # 发送连通性测试请求
+/ollama ping <model>      # 单模型实时诊断：TTFT/总耗时/账号/传输
+/ollama diag              # 可复制的净化 Markdown 诊断报告
 ```
 
 ## 安全说明
@@ -290,8 +302,10 @@ DSH Desktop（浅色主题）中的 Ollama Cloud 设置与用量面板：账号�
 - 更新路由仅在通过本地宿主机校验 `dsh-auth-*` Cookie 后才接受 Desktop 渲染器，与其他写入路由一致。
 - API 密钥通过 DSH 凭据服务解析；浏览器只能获知是否已配置，无法读取密钥值。
 - 自定义端点必须是完整的 `http(s)` 地址，不得包含账号密码或片段；link-local 与 metadata 地址会被拒绝。
-- `/status` 缓存 10 秒；刷新、测试、端点发现与账号探测路由为单飞并限流。
+- `/status` 缓存 10 秒；刷新、测试、端点发现、账号探测与模型探测路由为单飞并限流；配置导入限制 128 KiB，诊断报告限制 32 KiB。
 - 账号探测只返回状态、延迟、冷却元数据与脱敏错误摘要；API 密钥与上游原始响应头不会离开本机。
+- 配置导出使用显式白名单，不含密钥、令牌、环境变量名或本地路径；导入限制 128 KiB、通过 SSRF 校验 URL、丢弃密钥/未知字段并拒绝 `__proto__`/`constructor`/`prototype`。
+- 诊断报告使用严格白名单与双重脱敏（令牌、`Authorization`/Cookie 头、本地路径、私有 IP），上限 32 KiB，绝不输出原始环境或完整配置。
 
 ## 故障排查
 
@@ -305,6 +319,7 @@ DSH Desktop（浅色主题）中的 Ollama Cloud 设置与用量面板：账号�
 - **网关 502/504** — 密钥会切换到下一个账号；路由表中会显示 `rotation`。
 - **上下文窗口超限** — 适配器会从上游错误中读取实际上限、缓存 7 天并用更低的 `num_ctx` 做一次安全重试；若提示词本身过长则返回带实际上限的明确错误，绝不静默裁剪消息。
 - **回退模型未生效** — 回退只在流式输出开始前且遇到 429/503/504/408、模型配额或模型不支持时触发；图像/工具请求会跳过缺少能力的模型。
+- **原生传输工具调用 500** — 启用 `autoTransportFallback`，后续 30 分钟会直接使用可用传输；显式单模型传输会禁用回退。可用 `/ollama ping <model>` 或 **Test** 查看真实传输、账号与 TTFT。
 
 ## 限制与注意事项
 

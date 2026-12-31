@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import { applyCommands } from '../src/commands.ts'
@@ -142,4 +145,53 @@ test('usage command renders human-readable quota and window labels', async () =>
   assert.equal(result.kind, 'success')
   assert.match(result.text, /Included credits:/)
   assert.match(result.text, /Last 7 days:/)
+})
+
+test('ping command prints a compact model diagnostics line (#208 AC-1)', async () => {
+  const source = deps()
+  const calls: unknown[] = []
+  ;(source as unknown as { adapter: Record<string, unknown> }).adapter.pingModel = async (options: unknown) => {
+    calls.push(options)
+    return {
+      ok: true,
+      modelId: 'deepseek-v3.2',
+      accountLabel: 'acc1',
+      transport: 'native',
+      ttftMs: 420,
+      totalMs: 610,
+      httpStatus: 200,
+    }
+  }
+  const result = await registered(undefined, source).handler({ rawInput: 'ping deepseek-v3.2' })
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /^OK · deepseek-v3\.2 · acc1 · native · TTFT 420ms · total 610ms$/)
+  assert.deepEqual(calls[0], { modelId: 'deepseek-v3.2' })
+
+  const missing = await registered(undefined, source).handler({ rawInput: 'ping' })
+  assert.equal(missing.kind, 'error')
+  assert.match(missing.text, /Usage: \/ollama ping/)
+})
+
+test('diag command returns Markdown even with an empty request log (#209 AC-2)', async () => {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-ollama-command-diag-'))
+  try {
+    const source = deps()
+    ;(source as unknown as { adapter: Record<string, unknown> }).adapter.circuitState = () => ({
+      state: 'closed',
+      consecutiveFailures: 0,
+      openUntil: null,
+      retryAfterSec: 0,
+    })
+    ;(source as unknown as { adapter: Record<string, unknown> }).adapter.cooldownSummary = () => []
+    const result = await registered(undefined, source).handler({ rawInput: 'diag' })
+    assert.equal(result.kind, 'success')
+    assert.match(result.text, /## Ollama Cloud diagnostics/)
+    assert.match(result.text, /Plugin: \d+\.\d+\.\d+/)
+    assert.match(result.text, /### Recent requests/)
+    assert.match(result.text, /- none/)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
 })

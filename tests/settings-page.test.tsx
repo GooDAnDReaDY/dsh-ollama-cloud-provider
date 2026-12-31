@@ -76,10 +76,15 @@ function json(value: unknown): Response {
   })
 }
 
-async function renderPage(state: HostState = sampleState()) {
+async function renderPage(
+  state: HostState = sampleState(),
+  extra?: (url: string, init?: RequestInit) => Response | undefined,
+) {
   const original = globalThis.fetch
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
+    const custom = extra?.(url, init)
+    if (custom !== undefined) return custom
     if (url.includes('/dsh-ollama/state')) return json(state)
     if (url.includes('/dsh-ollama/status')) {
       return json({ ok: true, status: 200, latencyMs: 4, checkedAt: new Date(0).toISOString() })
@@ -127,6 +132,119 @@ test('settings page renders localized quota labels and transport inherit', async
     const options = Array.from(selects[0]!.querySelectorAll('option')).map((option) => option.value)
     assert.deepEqual(options, ['', 'native', 'openai-chat'])
     assert.match(selects[0]!.textContent ?? '', /Inherit \(native\)/)
+  } finally {
+    await page.restore()
+  }
+})
+
+test('settings page exposes model ping, portability and diagnostics actions (#208, #202, #209)', async () => {
+  const calls: Array<{ url: string; method: string; body?: string }> = []
+  const page = await renderPage(sampleState(), (url, init) => {
+    if (url.includes('/dsh-ollama/models/ping')) {
+      calls.push({ url, method: init?.method ?? 'GET', body: String(init?.body ?? '') })
+      return json({
+        ok: true,
+        modelId: 'model-1',
+        accountLabel: 'Alpha',
+        transport: 'native',
+        ttftMs: 42,
+        totalMs: 55,
+        httpStatus: 200,
+      })
+    }
+    if (url.includes('/dsh-ollama/config/export')) {
+      calls.push({ url, method: init?.method ?? 'GET' })
+      return json({
+        schemaVersion: 1,
+        exportedAt: new Date(0).toISOString(),
+        pluginVersion: '0.1.50',
+        modelOverrides: {},
+        accountRules: [],
+        accountLabels: ['default'],
+        pinnedModels: [],
+        hiddenModels: [],
+        fallbackChains: [],
+        profiles: [],
+        toolPriorityPatterns: [],
+        toolExcludePatterns: [],
+        budgetGuardrails: {},
+        showSidebarQuota: false,
+        defaultTransport: 'native',
+      })
+    }
+    if (url.includes('/dsh-ollama/config/import')) {
+      calls.push({ url, method: init?.method ?? 'GET', body: String(init?.body ?? '') })
+      const body = JSON.parse(String(init?.body ?? '{}')) as { dryRun?: boolean }
+      return json({
+        ok: true,
+        dryRun: body.dryRun === true,
+        applied: body.dryRun !== true,
+        changes: [{ field: 'showSidebarQuota', before: false, after: true }],
+        warnings: ['unmatched account ghost'],
+      })
+    }
+    if (url.includes('/dsh-ollama/diagnostics')) {
+      calls.push({ url, method: init?.method ?? 'GET' })
+      return json({
+        generatedAt: new Date(0).toISOString(),
+        pluginVersion: '0.1.50',
+        nodeVersion: 'v22.0.0',
+        platform: 'linux',
+        dshHostVersion: null,
+        defaultTransport: 'native',
+        showSidebarQuota: false,
+        accountCount: 2,
+        accountRulesCount: 0,
+        modelOverridesCount: 0,
+        health: { ok: true, circuit: { state: 'closed' } },
+        cooldowns: [],
+        catalogCache: null,
+        recentRequests: [],
+        markdown: '## Ollama Cloud diagnostics\n\n- Plugin: 0.1.50',
+      })
+    }
+    return undefined
+  })
+  try {
+    const text = page.div.textContent ?? ''
+    assert.match(text, /Config portability/)
+    assert.match(text, /Diagnostics/)
+    const buttons = Array.from(page.div.querySelectorAll('button')) as HTMLButtonElement[]
+    const testButton = buttons.find((button) => button.textContent === t('pingModel'))
+    assert.ok(testButton !== undefined)
+    await act(async () => {
+      testButton.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    assert.ok(calls.some((entry) => entry.url.includes('/models/ping')
+      && JSON.parse(entry.body).modelId === 'model-1'))
+    assert.match(page.div.textContent ?? '', /OK · Alpha · native · TTFT 42ms · 55ms/)
+
+    const exportButton = buttons.find((button) => button.textContent === t('exportConfig'))
+    assert.ok(exportButton !== undefined)
+    await act(async () => {
+      exportButton.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    assert.ok(calls.some((entry) => entry.url.includes('/config/export')))
+    const exported = page.div.querySelector('textarea[aria-label="' + t('exportedConfig') + '"]') as HTMLTextAreaElement | null
+    assert.ok(exported !== null)
+    assert.match(exported.value, /"schemaVersion": 1/)
+
+    const copyButton = buttons.find((button) => button.textContent === t('copyDiagnostics'))
+    assert.ok(copyButton !== undefined)
+    await act(async () => {
+      copyButton.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    assert.ok(calls.some((entry) => entry.url.includes('/diagnostics')))
+    const diagnosticText = page.div.querySelector('textarea[aria-label="' + t('diagnostics') + '"]') as HTMLTextAreaElement | null
+    const pageText = page.div.textContent ?? ''
+    assert.ok(diagnosticText?.value.includes('## Ollama Cloud diagnostics') === true
+      || pageText.includes(t('diagnosticsCopied')))
   } finally {
     await page.restore()
   }

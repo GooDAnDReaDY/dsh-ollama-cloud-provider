@@ -26,6 +26,7 @@ export interface PublicConfig {
   maxConcurrentPerAccount: number
   queueTimeoutMs: number
   circuitBreakerEnabled: boolean
+  autoTransportFallback: boolean
   circuitBreakerFailureThreshold: number
   circuitBreakerWindowMs: number
   circuitBreakerOpenMs: number
@@ -85,6 +86,7 @@ export function publicConfig(config: ResolvedConfig): PublicConfig {
     maxConcurrentPerAccount: config.maxConcurrentPerAccount,
     queueTimeoutMs: config.queueTimeoutMs,
     circuitBreakerEnabled: config.circuitBreakerEnabled,
+    autoTransportFallback: config.autoTransportFallback,
     circuitBreakerFailureThreshold: config.circuitBreakerFailureThreshold,
     circuitBreakerWindowMs: config.circuitBreakerWindowMs,
     circuitBreakerOpenMs: config.circuitBreakerOpenMs,

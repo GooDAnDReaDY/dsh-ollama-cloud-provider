@@ -1348,3 +1348,352 @@ test('clearAccountCooldowns resets one account and keeps the other (#191 AC-2)',
     : files.cooldownPath.lastIndexOf('\\'))
   assert.deepEqual(readdirSync(directory).filter((name) => name.endsWith('.tmp')), [])
 })
+
+test('auto transport fallback retries openai-chat after a native 500 and remembers the pair (#206 AC-1, AC-2)', async () => {
+  const urls: string[] = []
+  const accepts: string[] = []
+  const outcomes: Array<Record<string, unknown> | undefined> = []
+  const warnings: string[] = []
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    urls.push(String(url))
+    accepts.push(new Headers(init?.headers).get('accept') ?? '')
+    if (String(url).includes('/api/chat')) {
+      return new Response('{"error":"native protocol failure"}', {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const body = [
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+      'data: {"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}',
+      'data: [DONE]',
+      '',
+    ].join('\n\n')
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }) as typeof fetch
+  let now = 1_000_000
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      autoTransportFallback: true,
+      circuitBreakerEnabled: false,
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+    fetchImpl,
+    recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+      outcomes.push(outcome as Record<string, unknown> | undefined)
+    },
+    warn: (message) => { warnings.push(message) },
+    now: () => now,
+    ...paths(),
+  })
+  const chunks = await collect(adapter.stream(options))
+  assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'ok'))
+  assert.equal(urls.length, 2)
+  assert.match(urls[0] ?? '', /\/api\/chat$/)
+  assert.match(urls[1] ?? '', /\/v1\/chat\/completions$/)
+  assert.equal(accepts[0], 'application/x-ndjson')
+  assert.equal(accepts[1], 'text/event-stream')
+  assert.equal(outcomes.at(-1)?.ok, true)
+  assert.equal(outcomes.at(-1)?.transportUsed, 'openai-chat')
+  assert.equal(outcomes.at(-1)?.transportFallback, true)
+  assert.ok(warnings.some((line) => line.includes('transport fallback')))
+
+  await collect(adapter.stream(options))
+  assert.equal(urls.length, 3)
+  assert.match(urls[2] ?? '', /\/v1\/chat\/completions$/)
+  assert.equal(accepts[2], 'text/event-stream')
+  assert.equal(outcomes.at(-1)?.transportUsed, 'openai-chat')
+  assert.equal(outcomes.at(-1)?.ok, true)
+
+  now += 31 * 60_000
+  await collect(adapter.stream(options))
+  assert.equal(urls.length, 5)
+  assert.match(urls[3] ?? '', /\/api\/chat$/)
+  assert.match(urls[4] ?? '', /\/v1\/chat\/completions$/)
+  assert.equal(accepts[3], 'application/x-ndjson')
+  assert.equal(accepts[4], 'text/event-stream')
+})
+
+test('auto transport fallback does not switch on 401/429 (#206 AC-3)', async () => {
+  for (const status of [401, 429]) {
+    const urls: string[] = []
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({
+        apiKey: 'k',
+        autoTransportFallback: true,
+        circuitBreakerEnabled: false,
+      }),
+      resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+      fetchImpl: (async (url: string) => {
+        urls.push(String(url))
+        return new Response('{"error":"credentials or quota"}', {
+          status,
+          headers: { 'content-type': 'application/json' },
+        })
+      }) as typeof fetch,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    await assert.rejects(collect(adapter.stream(options)))
+    assert.equal(urls.length, 1)
+    assert.match(urls[0] ?? '', /\/api\/chat$/)
+  }
+})
+
+test('auto transport fallback does not switch after streaming started (#206 AC-4)', async () => {
+  const urls: string[] = []
+  const encoder = new TextEncoder()
+  const fetchImpl = (async (url: string) => {
+    urls.push(String(url))
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"message":{"role":"assistant","content":"hi"},"done":false}\n'))
+        controller.error(new Error('stream broke mid-flight'))
+      },
+    })
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      autoTransportFallback: true,
+      circuitBreakerEnabled: false,
+      streamIdleTimeoutMs: 1_000,
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+    fetchImpl,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  await assert.rejects(collect(adapter.stream(options)))
+  assert.equal(urls.length, 1)
+})
+
+test('auto transport fallback respects an explicit per-model transport (#206 R-1)', async () => {
+  const urls: string[] = []
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      autoTransportFallback: true,
+      modelTransports: { 'gpt-oss:120b': 'native' },
+      circuitBreakerEnabled: false,
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+    fetchImpl: (async (url: string) => {
+      urls.push(String(url))
+      return new Response('{"error":"native failure"}', { status: 500 })
+    }) as typeof fetch,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  await assert.rejects(collect(adapter.stream(options)))
+  assert.equal(urls.length, 1)
+})
+
+test('auto transport fallback retries the other transport after a malformed response (#206 R-1)', async () => {
+  const urls: string[] = []
+  const accepts: string[] = []
+  const outcomes: Array<Record<string, unknown> | undefined> = []
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'k',
+      transport: 'openai-chat',
+      autoTransportFallback: true,
+      circuitBreakerEnabled: false,
+    }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      urls.push(String(url))
+      accepts.push(new Headers(init?.headers).get('accept') ?? '')
+      if (String(url).includes('/v1/chat/completions')) {
+        return new Response('not json', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return ndjson(['{"message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}'])
+    }) as typeof fetch,
+    recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+      outcomes.push(outcome as Record<string, unknown> | undefined)
+    },
+    ...paths(),
+  })
+  const chunks = await collect(adapter.stream(options))
+  assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'ok'))
+  assert.equal(urls.length, 2)
+  assert.match(urls[0] ?? '', /\/v1\/chat\/completions$/)
+  assert.match(urls[1] ?? '', /\/api\/chat$/)
+  assert.equal(accepts[0], 'text/event-stream')
+  assert.equal(accepts[1], 'application/x-ndjson')
+  assert.equal(outcomes.at(-1)?.transportFallback, true)
+  assert.equal(outcomes.at(-1)?.transportUsed, 'native')
+  assert.equal(adapter.routingTrace().filter((entry) => entry.ok).length, 1)
+})
+
+test('auto transport fallback does not rotate or cool accounts on protocol 500 (#206, #233)', async () => {
+  const urls: string[] = []
+  const auths: string[] = []
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    urls.push(String(url))
+    auths.push(new Headers(init?.headers).get('authorization') ?? '')
+    if (String(url).includes('/api/chat')) {
+      return new Response('{"error":"native protocol failure"}', { status: 500 })
+    }
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({
+      apiKey: 'ka',
+      autoTransportFallback: true,
+      circuitBreakerEnabled: false,
+    }),
+    resolveKey: async () => ({ key: 'ka', source: 'test', label: 'A' }),
+    resolveKeys: async () => [
+      { key: 'ka', source: 'test', label: 'A' },
+      { key: 'kb', source: 'test', label: 'B' },
+    ],
+    fetchImpl,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  await collect(adapter.stream(options))
+  assert.deepEqual(urls.map((url) => url.endsWith('/api/chat') ? 'native' : 'openai-chat'), ['native', 'openai-chat'])
+  assert.deepEqual(auths, ['Bearer ka', 'Bearer ka'])
+  assert.equal(adapter.accountHealth('ka'), undefined)
+  assert.equal(adapter.accountHealth('kb'), undefined)
+  assert.equal(adapter.routingTrace().filter((entry) => entry.ok).length, 1)
+})
+
+test('auto transport fallback covers 422 and 502 responses (#206 R-1)', async () => {
+  for (const status of [422, 502]) {
+    const urls: string[] = []
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({
+        apiKey: 'k',
+        autoTransportFallback: true,
+        circuitBreakerEnabled: false,
+      }),
+      resolveKey: async () => ({ key: 'k', source: 'test', label: 'A' }),
+      fetchImpl: (async (url: string) => {
+        urls.push(String(url))
+        if (String(url).includes('/api/chat')) return new Response('{"error":"protocol failure"}', { status })
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+      }) as typeof fetch,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    await collect(adapter.stream(options))
+    assert.equal(urls.length, 2)
+    assert.match(urls[1] ?? '', /\/v1\/chat\/completions$/)
+  }
+})
+
+test('pingModel sends a minimal native request and reports diagnostics (#208 AC-1)', async () => {
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+  const outcomes: Array<Record<string, unknown> | undefined> = []
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) as Record<string, unknown> })
+    if (String(url).includes('/api/chat')) {
+      return ndjson(['{"message":{"role":"assistant","content":"OK"},"done":true,"done_reason":"stop"}'])
+    }
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k', autoTransportFallback: false }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'acc1' }),
+    resolveKeys: async () => [{ key: 'k', source: 'test', label: 'acc1' }],
+    fetchImpl,
+    recordRequest: (_provider, _model, purpose, _account, _reason, outcome) => {
+      outcomes.push({ purpose, ...(outcome as Record<string, unknown> | undefined) })
+    },
+    ...paths(),
+  })
+  const result = await adapter.pingModel({ modelId: 'deepseek-v3.2', transport: 'openai-chat' })
+  assert.equal(result.ok, true)
+  assert.equal(result.modelId, 'deepseek-v3.2')
+  assert.equal(result.accountLabel, 'acc1')
+  assert.equal(result.transport, 'openai-chat')
+  assert.equal(typeof result.ttftMs, 'number')
+  assert.equal(typeof result.totalMs, 'number')
+  assert.equal(result.httpStatus, 200)
+  assert.equal(requests.length, 1)
+  assert.match(requests[0]?.url ?? '', /\/v1\/chat\/completions$/)
+  assert.equal(requests[0]?.body.max_tokens, 16)
+  assert.equal(requests[0]?.body.stream, true)
+  assert.equal(outcomes.at(-1)?.isProbe, true)
+  assert.equal(outcomes.at(-1)?.ok, true)
+  assert.equal(outcomes.at(-1)?.transportUsed, 'openai-chat')
+
+  const nativeRequests: Array<Record<string, unknown>> = []
+  const nativeAdapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k' }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'acc1' }),
+    resolveKeys: async () => [{ key: 'k', source: 'test', label: 'acc1' }],
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      nativeRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return ndjson(['{"message":{"role":"assistant","content":"OK"},"done":true,"done_reason":"stop"}'])
+    }) as typeof fetch,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  await nativeAdapter.pingModel({ modelId: 'deepseek-v3.2' })
+  const nativeOptions = nativeRequests[0]?.options as { num_predict?: number } | undefined
+  assert.equal(nativeOptions?.num_predict, 16)
+  assert.equal(nativeRequests[0]?.think, false)
+})
+
+test('pingModel sanitizes upstream 503 failures (#208 AC-2)', async () => {
+  const outcomes: Array<Record<string, unknown> | undefined> = []
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k', circuitBreakerEnabled: false }),
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'acc1' }),
+    resolveKeys: async () => [{ key: 'k', source: 'test', label: 'acc1' }],
+    fetchImpl: (async () => new Response(
+      '{"error":"upstream unavailable ollama_secret_999 /home/vadim/.dsh 192.168.1.111"}',
+      { status: 503 },
+    )) as typeof fetch,
+    recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+      outcomes.push(outcome as Record<string, unknown> | undefined)
+    },
+    ...paths(),
+  })
+  const result = await adapter.pingModel({ modelId: 'deepseek-v3.2' })
+  assert.equal(result.ok, false)
+  assert.equal(result.httpStatus, 503)
+  assert.ok((result.errorSummary ?? '').length > 0)
+  assert.equal((result.errorSummary ?? '').includes('ollama_secret_999'), false)
+  assert.equal((result.errorSummary ?? '').includes('/home/vadim'), false)
+  assert.equal((result.errorSummary ?? '').includes('192.168.1.111'), false)
+  assert.equal(outcomes.at(-1)?.isProbe, true)
+  assert.equal(outcomes.at(-1)?.ok, false)
+  assert.equal(outcomes.at(-1)?.error, 'SERVER')
+})
+
+test('pingModel respects the pinned activeAccount when no accountId is given (#232)', async () => {
+  let authorization = ''
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'ka', activeAccount: 'B' }),
+    resolveKey: async () => ({ key: 'ka', source: 'test', label: 'A' }),
+    resolveKeys: async () => [
+      { key: 'ka', source: 'test', label: 'A' },
+      { key: 'kb', source: 'test', label: 'B' },
+    ],
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      authorization = new Headers(init?.headers).get('authorization') ?? ''
+      return ndjson(['{"message":{"role":"assistant","content":"OK"},"done":true,"done_reason":"stop"}'])
+    }) as typeof fetch,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  const result = await adapter.pingModel({ modelId: 'deepseek-v3.2' })
+  assert.equal(result.ok, true)
+  assert.equal(result.accountLabel, 'B')
+  assert.equal(authorization, 'Bearer kb')
+})

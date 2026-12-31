@@ -11,6 +11,7 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 
 import { OllamaCloudAdapter } from '../src/adapter.ts'
 import { resolveConfig } from '../src/config.ts'
+import { flushRequestLog, recordRequest } from '../src/request-log.ts'
 import { applyRoutes, localVerificationOrigin } from '../src/routes.ts'
 
 function fakeRes(): {
@@ -1182,3 +1183,334 @@ async function collectAdapter(
   for await (const chunk of adapter.stream(options)) chunks.push(chunk)
   return chunks
 }
+
+function rawPostJson(text: string): unknown {
+  const payload = Buffer.from(text)
+  return {
+    method: 'POST',
+    headers: {
+      host: '127.0.0.1:3080',
+      origin: 'http://127.0.0.1:3080',
+      'content-type': 'application/json',
+    },
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {
+      yield payload
+    },
+  }
+}
+
+test('config export omits secrets and import supports dry-run, apply and rejects unsafe input (#202 AC-1..AC-4)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const mutations: Array<Array<{ op: string; path: string[]; value?: unknown }>> = []
+  const settings = {
+    writable: true,
+    describe: () => [],
+    mutate: async (_ns: string, ops: Array<{ op: string; path: string[]; value?: unknown }>) => { mutations.push(ops) },
+  }
+  const ctx = {
+    get: (name: string) => name === 'settings' ? settings : undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const config = resolveConfig({
+    apiKey: 'sk-test-secret-123',
+    accounts: [{ label: 'second', apiKey: 'sk-test-secret-123', apiKeyEnv: 'OLLAMA_API_KEY_2' }],
+    modelOverrides: { 'model-1': { contextWindow: 32768 } },
+    modelAccountRules: [{ pattern: 'model-*', account: 'second' }],
+    fallbackChains: [{ pattern: 'model-1', fallbacks: ['model-2'] }],
+    showSidebarQuota: false,
+    transport: 'native',
+  })
+  const adapter = {
+    listModels: async () => [],
+    accountHealth: () => undefined,
+    routingTrace: () => [],
+    stream: async function* () { yield { type: 'finish', reason: { kind: 'stop' } } },
+  }
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter,
+    pool: { resolveAll: async () => [], resolve: async () => { throw new Error('missing') } },
+    usage: { read: async () => undefined, usage: async () => undefined, clear: () => {} },
+    verifyHost: async () => true,
+  } as never)
+
+  const exportRoute = routes.get('/dsh-ollama/config/export')
+  assert.ok(exportRoute !== undefined)
+  const exported = fakeRes()
+  await exportRoute({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, exported)
+  assert.equal(exported.statusCode, 200)
+  const exportText = exported.body()
+  assert.equal(exportText.includes('sk-test-secret-123'), false)
+  assert.equal(exportText.includes('"apiKey"'), false)
+  assert.match(exportText, /modelOverrides/)
+  assert.match(exportText, /accountRules/)
+  const document = JSON.parse(exportText) as Record<string, unknown>
+  assert.equal(document.schemaVersion, 1)
+  assert.deepEqual(document.accountLabels, ['default', 'second'])
+
+  const importRoute = routes.get('/dsh-ollama/config/import')
+  assert.ok(importRoute !== undefined)
+
+  const dangerousUrl = fakeRes()
+  await importRoute(postJson({
+    dryRun: true,
+    document: { schemaVersion: 1, apiBase: 'http://169.254.169.254' },
+  }), dangerousUrl)
+  assert.equal(dangerousUrl.statusCode, 400)
+
+  const proto = fakeRes()
+  await importRoute(rawPostJson('{"dryRun":true,"document":{"schemaVersion":1,"__proto__":{"polluted":true}}}'), proto)
+  assert.equal(proto.statusCode, 400)
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined)
+
+  const badExportedAt = fakeRes()
+  await importRoute(postJson({
+    dryRun: true,
+    document: { schemaVersion: 1, exportedAt: 42 },
+  }), badExportedAt)
+  assert.equal(badExportedAt.statusCode, 400)
+
+  const badPluginVersion = fakeRes()
+  await importRoute(postJson({
+    dryRun: true,
+    document: { schemaVersion: 1, pluginVersion: '' },
+  }), badPluginVersion)
+  assert.equal(badPluginVersion.statusCode, 400)
+
+  const apiBaseModel = fakeRes()
+  await importRoute(postJson({
+    dryRun: true,
+    document: { schemaVersion: 1, modelOverrides: { apiBase: { contextWindow: 4096 } } },
+  }), apiBaseModel)
+  assert.equal(apiBaseModel.statusCode, 200)
+  const apiBaseModelBody = JSON.parse(apiBaseModel.body()) as { changes: Array<{ field: string }> }
+  assert.ok(apiBaseModelBody.changes.some((change) => change.field === 'modelOverrides'))
+
+  const next = {
+    ...document,
+    showSidebarQuota: true,
+    modelOverrides: { 'model-1': { contextWindow: 65536 } },
+    accountRules: [
+      { pattern: 'model-*', account: 'second' },
+      { pattern: 'ghost-*', account: 'ghost' },
+    ],
+  }
+  const dry = fakeRes()
+  await importRoute(postJson({ dryRun: true, document: next }), dry)
+  assert.equal(dry.statusCode, 200)
+  const dryBody = JSON.parse(dry.body()) as {
+    dryRun: boolean
+    changes: Array<{ field: string }>
+    warnings: string[]
+  }
+  assert.equal(dryBody.dryRun, true)
+  assert.ok(dryBody.changes.some((change) => change.field === 'modelOverrides'))
+  assert.ok(dryBody.changes.some((change) => change.field === 'showSidebarQuota'))
+  assert.ok(dryBody.warnings.some((warning) => warning.includes('ghost')))
+  assert.equal(mutations.length, 0)
+
+  const apply = fakeRes()
+  await importRoute(postJson({ dryRun: false, document: next }), apply)
+  assert.equal(apply.statusCode, 200)
+  const applyBody = JSON.parse(apply.body()) as { applied: boolean; warnings: string[] }
+  assert.equal(applyBody.applied, true)
+  assert.equal(mutations.length, 1)
+  const ops = mutations[0] ?? []
+  assert.ok(ops.some((entry) => entry.path[0] === 'showSidebarQuota' && entry.value === true))
+  assert.ok(ops.some((entry) => entry.path[0] === 'modelOverrides'))
+  assert.ok(ops.some((entry) => entry.path[0] === 'modelAccountRules'
+    && Array.isArray(entry.value)
+    && (entry.value as Array<{ account: string }>).every((rule) => rule.account === 'second')))
+  assert.equal(ops.some((entry) => entry.path[0] === 'apiKey' || entry.path[0] === 'accounts'), false)
+})
+
+test('models ping route validates input, rate-limits per model and returns diagnostics (#208 AC-1..AC-3)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ollama-routes-ping-'))
+  let mode: 'ok' | 'fail' = 'ok'
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+  const config = resolveConfig({ apiKey: 'k', circuitBreakerEnabled: false })
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => ({ key: 'k', source: 'test', label: 'acc1' }),
+    resolveKeys: async () => [{ key: 'k', source: 'test', label: 'acc1' }],
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      requests.push({ url: String(url), body: JSON.parse(String(init?.body)) as Record<string, unknown> })
+      if (mode === 'fail') return new Response('{"error":"upstream down"}', { status: 503 })
+      return new Response(
+        '{"message":{"role":"assistant","content":"OK"},"done":true,"done_reason":"stop"}',
+        { status: 200, headers: { 'content-type': 'application/x-ndjson' } },
+      )
+    }) as typeof fetch,
+    recordRequest: () => {},
+    cooldownPath: join(dir, 'cooldowns.json'),
+    stickyPath: join(dir, 'sticky.json'),
+  })
+  applyRoutes(ctx, web, {
+    config: () => config,
+    adapter,
+    pool: { resolveAll: async () => [{ key: 'k', source: 'test', label: 'acc1' }] } as never,
+    usage: { read: async () => undefined, usage: async () => undefined, clear: () => {} },
+    verifyHost: async () => true,
+  } as never)
+  const ping = routes.get('/dsh-ollama/models/ping')
+  assert.ok(ping !== undefined)
+
+  const ok = fakeRes()
+  await ping(postJson({ modelId: 'deepseek-v3.2' }), ok)
+  assert.equal(ok.statusCode, 200)
+  const okBody = JSON.parse(ok.body()) as {
+    ok: boolean
+    modelId: string
+    accountLabel: string
+    transport: string
+    ttftMs: number
+    totalMs: number
+    httpStatus: number
+  }
+  assert.equal(okBody.ok, true)
+  assert.equal(okBody.modelId, 'deepseek-v3.2')
+  assert.equal(okBody.accountLabel, 'acc1')
+  assert.equal(okBody.transport, 'native')
+  assert.equal(typeof okBody.ttftMs, 'number')
+  assert.equal(typeof okBody.totalMs, 'number')
+  assert.equal(okBody.httpStatus, 200)
+  const nativeOptions = requests[0]?.body.options as { num_predict?: number } | undefined
+  assert.equal(nativeOptions?.num_predict, 16)
+  assert.equal(requests[0]?.body.think, false)
+
+  const limited = fakeRes()
+  await ping(postJson({ modelId: 'deepseek-v3.2' }), limited)
+  assert.equal(limited.statusCode, 429)
+
+  const empty = fakeRes()
+  await ping(postJson({ modelId: '' }), empty)
+  assert.equal(empty.statusCode, 400)
+
+  const tooLong = fakeRes()
+  await ping(postJson({ modelId: 'x'.repeat(201) }), tooLong)
+  assert.equal(tooLong.statusCode, 400)
+
+  mode = 'fail'
+  const failed = fakeRes()
+  await ping(postJson({ modelId: 'other-model' }), failed)
+  assert.equal(failed.statusCode, 200)
+  const failedBody = JSON.parse(failed.body()) as { ok: boolean; httpStatus: number; errorSummary?: string }
+  assert.equal(failedBody.ok, false)
+  assert.equal(failedBody.httpStatus, 503)
+  assert.ok((failedBody.errorSummary ?? '').length > 0)
+})
+
+test('diagnostics route returns a sanitized report with the last 10 requests (#209 AC-1)', async () => {
+  const routes = new Map<string, (req: unknown, res: unknown) => Promise<void>>()
+  const ctx = {
+    get: () => undefined,
+    effect: (fn: () => () => void) => { fn(); return () => {} },
+  } as never
+  const web = {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }) => {
+      routes.set(path, handler)
+      return () => {}
+    },
+  } as never
+  const tempHome = mkdtempSync(join(tmpdir(), 'dsh-ollama-diagnostics-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tempHome
+  try {
+    for (let index = 0; index < 12; index += 1) {
+      recordRequest('ollama-cloud', `model-${index}`, 1_000 + index, undefined, 'acc1', 'default', {
+        ok: index % 2 === 0,
+        latencyMs: 12,
+        ...(index === 11
+          ? { error: 'ollama_secret_999 /home/vadim/.dsh 192.168.1.111' }
+          : {}),
+      })
+    }
+    recordRequest('ollama-cloud', 'bad-time', 1e20, undefined, 'acc1', 'default', { ok: true, latencyMs: 1 })
+    await flushRequestLog()
+    const config = resolveConfig({
+      apiKey: 'ollama_secret_999',
+      accounts: [{ label: 'acc1', apiKey: 'ollama_secret_999' }],
+      modelOverrides: { 'model-1': { contextWindow: 4096 } },
+      modelAccountRules: [{ pattern: 'model-*', account: 'acc1' }],
+    })
+    applyRoutes(ctx, web, {
+      config: () => config,
+      adapter: {
+        listModels: async () => [],
+        accountHealth: () => undefined,
+        routingTrace: () => [],
+        stream: async function* () { yield { type: 'finish', reason: { kind: 'stop' } } },
+        circuitState: () => ({ state: 'closed', consecutiveFailures: 0, openUntil: null, retryAfterSec: 0 }),
+        cooldownSummary: () => [{ reason: 'rate-limit', remainingMs: 60_000 }],
+      } as never,
+      pool: { resolveAll: async () => [], resolve: async () => { throw new Error('missing') } },
+      usage: { read: async () => undefined, usage: async () => undefined, clear: () => {} },
+      verifyHost: async () => true,
+    } as never)
+    const diagnostics = routes.get('/dsh-ollama/diagnostics')
+    assert.ok(diagnostics !== undefined)
+    const res = fakeRes()
+    await diagnostics({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, res)
+    assert.equal(res.statusCode, 200)
+    const text = res.body()
+    assert.equal(text.includes('ollama_secret_999'), false)
+    assert.equal(text.includes('/home/vadim'), false)
+    assert.equal(text.includes('192.168.1.111'), false)
+    const body = JSON.parse(text) as {
+      pluginVersion: string
+      nodeVersion: string
+      platform: string
+      accountRulesCount: number
+      modelOverridesCount: number
+      recentRequests: Array<{ model: string; error?: string }>
+      markdown: string
+    }
+    assert.ok(body.pluginVersion !== '')
+    assert.ok(body.nodeVersion !== '')
+    assert.ok(body.platform !== '')
+    assert.equal(body.accountRulesCount, 1)
+    assert.equal(body.modelOverridesCount, 1)
+    assert.equal(body.recentRequests.length, 10)
+    assert.equal(body.recentRequests[0]?.model, 'model-2')
+    assert.equal(body.recentRequests.at(-1)?.model, 'model-11')
+    assert.equal(body.recentRequests.some((entry) => entry.model === 'bad-time'), false)
+    assert.match(body.markdown, /## Ollama Cloud diagnostics/)
+    assert.equal(Buffer.byteLength(body.markdown, 'utf8') <= 32 * 1024, true)
+
+    for (let index = 0; index < 10; index += 1) {
+      recordRequest('ollama-cloud', `big-${index}`, 2_000 + index, undefined, 'acc1', 'default', {
+        ok: false,
+        latencyMs: 12,
+        error: `fail ${'x'.repeat(5_000)}`,
+      })
+    }
+    await flushRequestLog()
+    const capped = fakeRes()
+    await diagnostics({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, capped)
+    assert.equal(capped.statusCode, 200)
+    assert.equal(Buffer.byteLength(capped.body(), 'utf8') <= 32 * 1024, true)
+    const cappedBody = JSON.parse(capped.body()) as { recentRequests: Array<{ model: string }> }
+    assert.equal(cappedBody.recentRequests.at(-1)?.model, 'big-9')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
+})

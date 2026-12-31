@@ -105,6 +105,8 @@ export interface Config {
   queueTimeoutMs?: number
   /** Enable the upstream circuit breaker. */
   circuitBreakerEnabled?: boolean
+  /** Pre-response fallback to the other transport on protocol/server errors. */
+  autoTransportFallback?: boolean
   /** Consecutive upstream failures before the breaker opens. */
   circuitBreakerFailureThreshold?: number
   /** Window in milliseconds for counting consecutive failures. */
@@ -197,6 +199,7 @@ export const Config: z<Config> = z.object({
   maxConcurrentPerAccount: markVolatile(z.number().min(0).max(64).step(1).default(0)),
   queueTimeoutMs: markVolatile(z.number().min(1).max(600_000).step(1).default(15_000)),
   circuitBreakerEnabled: markVolatile(z.boolean().default(true)),
+  autoTransportFallback: markVolatile(z.boolean().default(false)),
   circuitBreakerFailureThreshold: markVolatile(z.number().min(1).max(100).step(1).default(5)),
   circuitBreakerWindowMs: markVolatile(z.number().min(1_000).max(600_000).step(1).default(60_000)),
   circuitBreakerOpenMs: markVolatile(z.number().min(1_000).max(600_000).step(1).default(30_000)),
@@ -289,6 +292,7 @@ export interface ResolvedConfig {
   maxConcurrentPerAccount: number
   queueTimeoutMs: number
   circuitBreakerEnabled: boolean
+  autoTransportFallback: boolean
   circuitBreakerFailureThreshold: number
   circuitBreakerWindowMs: number
   circuitBreakerOpenMs: number
@@ -585,6 +589,7 @@ export function resolveConfig(config: Config): ResolvedConfig {
       : 0,
     queueTimeoutMs: positiveInt(config.queueTimeoutMs, 15_000),
     circuitBreakerEnabled: config.circuitBreakerEnabled !== false,
+    autoTransportFallback: config.autoTransportFallback === true,
     circuitBreakerFailureThreshold: positiveInt(config.circuitBreakerFailureThreshold, 5),
     circuitBreakerWindowMs: positiveInt(config.circuitBreakerWindowMs, 60_000),
     circuitBreakerOpenMs: positiveInt(config.circuitBreakerOpenMs, 30_000),

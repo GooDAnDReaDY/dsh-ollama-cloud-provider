@@ -21,6 +21,13 @@ import { NS, type Config, type ResolvedConfig } from './config.ts'
 import { accountLabel, type KeyPool } from './credentials.ts'
 import { discoverModels } from './discovery.ts'
 import { checkEndpoint } from './endpoints.ts'
+import {
+  MAX_IMPORT_BYTES,
+  PortableConfigError,
+  exportPortableConfig,
+  parsePortableConfig,
+} from './config-portability.ts'
+import { collectDiagnostics } from './diagnostics.ts'
 import { priceFor } from './pricing.ts'
 import { authorityHostname, isLocalHostname } from './local-host.ts'
 import { PROVIDER } from './provider-ids.ts'
@@ -209,13 +216,13 @@ function loopbackHost(req: IncomingMessage): boolean {
   }
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buffer.length
-    if (size > MAX_BODY_BYTES) throw new Error('payload too large')
+    if (size > maxBytes) throw new Error('payload too large')
     chunks.push(buffer)
   }
   if (size === 0) return {}
@@ -344,6 +351,7 @@ function configOps(patch: Record<string, unknown>): Array<{ op: 'set' | 'unset';
   if ('maxConcurrentPerAccount' in patch) set('maxConcurrentPerAccount', patch.maxConcurrentPerAccount)
   if ('queueTimeoutMs' in patch) set('queueTimeoutMs', patch.queueTimeoutMs)
   if ('circuitBreakerEnabled' in patch) set('circuitBreakerEnabled', patch.circuitBreakerEnabled === true)
+  if ('autoTransportFallback' in patch) set('autoTransportFallback', patch.autoTransportFallback === true)
   if ('circuitBreakerFailureThreshold' in patch) set('circuitBreakerFailureThreshold', patch.circuitBreakerFailureThreshold)
   if ('circuitBreakerWindowMs' in patch) set('circuitBreakerWindowMs', patch.circuitBreakerWindowMs)
   if ('circuitBreakerOpenMs' in patch) set('circuitBreakerOpenMs', patch.circuitBreakerOpenMs)
@@ -546,6 +554,9 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
   const discoverGuard = createRouteGuard(1_000)
   const testGuard = createRouteGuard(2_000)
   const probeGuard = createRouteGuard(5_000)
+  const pingStates = new Map<string, { last: number; inflight: boolean }>()
+  const PING_RATE_MS = 3_000
+  const PING_MODEL_MAX = 200
   let probeInflight: { accountId: string | undefined; promise: Promise<unknown[]> } | undefined
   const readOnly = (req: IncomingMessage, res: ServerResponse): boolean => {
     if (req.method !== 'GET') {
@@ -570,6 +581,172 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
     }
     return true
   }
+
+  route('/dsh-ollama/diagnostics', async (req, res) => {
+    if (!readOnly(req, res)) return
+    try {
+      const report = await collectDiagnostics(deps.config(), deps.adapter)
+      json(res, 200, report)
+    } catch (error) {
+      json(res, 500, { error: error instanceof Error ? error.message : 'diagnostics failed' })
+    }
+  })
+
+  route('/dsh-ollama/config/export', async (req, res) => {
+    if (!readOnly(req, res)) return
+    try {
+      json(res, 200, exportPortableConfig(deps.config()))
+    } catch (error) {
+      json(res, 500, { error: error instanceof Error ? error.message : 'config export failed' })
+    }
+  })
+
+  route('/dsh-ollama/config/import', async (req, res) => {
+    if (!(await requirePost(req, res, verifyHost))) return
+    let body: Record<string, unknown>
+    try {
+      body = await readJson(req, MAX_IMPORT_BYTES)
+    } catch (error) {
+      json(res, 400, { error: error instanceof Error ? error.message : 'invalid body' })
+      return
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      json(res, 400, { error: 'dryRun must be boolean' })
+      return
+    }
+    const dryRun = body.dryRun === true
+    const document = body.document !== undefined
+      ? body.document
+      : body.config !== undefined
+        ? body.config
+        : body.data !== undefined
+          ? body.data
+          : body
+    let parsed: ReturnType<typeof parsePortableConfig>
+    try {
+      parsed = parsePortableConfig(document, deps.config())
+    } catch (error) {
+      if (error instanceof PortableConfigError) {
+        json(res, 400, { error: error.message })
+      } else {
+        json(res, 400, { error: 'invalid import document' })
+      }
+      return
+    }
+    let ops: ReturnType<typeof configOps>
+    try {
+      ops = configOps(parsed.patch)
+    } catch (error) {
+      json(res, 400, { error: error instanceof Error ? error.message : 'invalid import document' })
+      return
+    }
+    if (ops.length === 0) {
+      json(res, 400, { error: 'no importable fields in document' })
+      return
+    }
+    if (dryRun) {
+      json(res, 200, {
+        ok: true,
+        dryRun: true,
+        applied: false,
+        changes: parsed.changes,
+        warnings: parsed.warnings,
+      })
+      return
+    }
+    const settings = getSettings(ctx)
+    if (settings?.mutate === undefined) {
+      json(res, 503, { error: 'settings service unavailable' })
+      return
+    }
+    if (settings.writable === false) {
+      json(res, 403, { error: 'settings are read-only' })
+      return
+    }
+    try {
+      await settings.mutate(NS, ops, settingsRevision(ctx))
+      deps.usage.clear()
+      deps.refreshTui?.()
+      json(res, 200, {
+        ok: true,
+        dryRun: false,
+        applied: true,
+        changes: parsed.changes,
+        warnings: parsed.warnings,
+      })
+    } catch (error) {
+      json(res, 500, { error: error instanceof Error ? error.message : 'config import failed' })
+    }
+  })
+
+  route('/dsh-ollama/models/ping', async (req, res) => {
+    if (!(await requirePost(req, res, verifyHost))) return
+    let body: Record<string, unknown>
+    try {
+      body = await readJson(req)
+    } catch (error) {
+      json(res, 400, { error: error instanceof Error ? error.message : 'invalid body' })
+      return
+    }
+    if (typeof body.modelId !== 'string') {
+      json(res, 400, { error: 'modelId is required' })
+      return
+    }
+    const modelId = body.modelId.trim()
+    if (modelId === '' || modelId.length > PING_MODEL_MAX || /\s/.test(modelId)) {
+      json(res, 400, { error: 'invalid modelId' })
+      return
+    }
+    if (body.accountId !== undefined && typeof body.accountId !== 'string') {
+      json(res, 400, { error: 'accountId must be a string' })
+      return
+    }
+    const accountId = typeof body.accountId === 'string' && body.accountId.trim() !== ''
+      ? body.accountId.trim()
+      : undefined
+    if (body.transport !== undefined && body.transport !== 'native' && body.transport !== 'openai-chat') {
+      json(res, 400, { error: 'transport must be native or openai-chat' })
+      return
+    }
+    const transport = body.transport === 'native' || body.transport === 'openai-chat'
+      ? body.transport
+      : undefined
+    if (typeof deps.adapter.pingModel !== 'function') {
+      json(res, 503, { error: 'model ping unavailable' })
+      return
+    }
+    const now = Date.now()
+    const state = pingStates.get(modelId)
+    if (state?.inflight === true) {
+      json(res, 429, { error: 'ping already in progress' })
+      return
+    }
+    if (state !== undefined && now - state.last < PING_RATE_MS) {
+      json(res, 429, { error: 'rate limited; retry shortly' })
+      return
+    }
+    for (const [id, entry] of pingStates) {
+      if (!entry.inflight && now - entry.last >= PING_RATE_MS) pingStates.delete(id)
+    }
+    if (!pingStates.has(modelId) && pingStates.size >= 200) {
+      const oldest = pingStates.keys().next().value
+      if (oldest !== undefined) pingStates.delete(oldest)
+    }
+    const nextState = { last: now, inflight: true }
+    pingStates.set(modelId, nextState)
+    try {
+      const result = await deps.adapter.pingModel({
+        modelId,
+        ...(accountId === undefined ? {} : { accountId }),
+        ...(transport === undefined ? {} : { transport }),
+      })
+      json(res, 200, result)
+    } catch (error) {
+      json(res, 500, { error: error instanceof Error ? error.message : 'model ping failed' })
+    } finally {
+      if (pingStates.get(modelId) === nextState) nextState.inflight = false
+    }
+  })
 
   route('/dsh-ollama/state', async (req, res) => {
     if (!(await privateRead(req, res))) return
