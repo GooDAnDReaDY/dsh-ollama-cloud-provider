@@ -9,7 +9,7 @@ import type {} from '@deepseek-ai/dsh-web'
 
 import { OllamaCloudAdapter } from './adapter.ts'
 import { setBestEffortLogger, bestEffortFailed } from './best-effort.ts'
-import { refreshCatalog } from './catalog.ts'
+import { refreshCatalog, type LocalKeyResolver } from './catalog.ts'
 import { createCatalogScheduler } from './catalog-scheduler.ts'
 import { applyCommands } from './commands.ts'
 import { Config, NS, resolveConfig, unwrapVolatileConfig } from './config.ts'
@@ -51,6 +51,20 @@ export function apply(ctx: Context, config: Config): void {
   setBestEffortLogger({ debug: (message) => logger.debug(message), warn: (message) => logger.warn(message) })
   const current = () => resolveConfig(unwrapVolatileConfig(config))
   const keys = createKeyPool(ctx, current)
+  const resolveLocalKey: LocalKeyResolver = async (account) => {
+    try {
+      const entries = await keys.resolveAll(PROVIDER)
+      const normalizedBase = account.apiBase.replace(/\/+$/, '')
+      const hit = entries.find((entry) => entry.kind === 'local' && (
+        entry.label === account.label
+        || (entry.apiBase !== undefined && entry.apiBase.replace(/\/+$/, '') === normalizedBase)
+      ))
+      return hit?.key
+    } catch (error) {
+      bestEffortFailed('resolveLocalKey', error)
+      return undefined
+    }
+  }
   const usage = createUsageReader(current, (provider) => keys.resolve(provider))
   const adapter = new OllamaCloudAdapter({
     config: current,
@@ -77,7 +91,7 @@ export function apply(ctx: Context, config: Config): void {
     const warm = initial.autoRefresh
       ? setTimeout(() => {
           const config = current()
-          if (config.autoRefresh) void refreshCatalog(config, fetch).catch((err: unknown) => bestEffortFailed('warmCatalog', err))
+          if (config.autoRefresh) void refreshCatalog(config, fetch, false, resolveLocalKey).catch((err: unknown) => bestEffortFailed('warmCatalog', err))
         }, 1_000)
       : undefined
     warm?.unref?.()
@@ -86,7 +100,7 @@ export function apply(ctx: Context, config: Config): void {
         const config = current()
         return { autoRefresh: config.autoRefresh, refreshMinutes: config.refreshMinutes }
       },
-      refresh: () => refreshCatalog(current(), fetch, true),
+      refresh: () => refreshCatalog(current(), fetch, true, resolveLocalKey),
       onError: (error: unknown) => bestEffortFailed('refreshCatalog', error),
     })
     return () => {
@@ -138,6 +152,7 @@ export function apply(ctx: Context, config: Config): void {
           return undefined
         }
       },
+      cacheTtlSec: () => current().webCacheTtlSec,
     }
     webCtx.effect(
       () => webCtx.web.registerSearchProvider(new OllamaWebSearchProvider(options)),

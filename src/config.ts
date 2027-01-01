@@ -2,7 +2,7 @@ import { createRequire } from 'node:module'
 
 import z from '@deepseek-ai/schemastery'
 
-import { endpointOr } from './endpoints.ts'
+import { checkEndpoint, endpointOr } from './endpoints.ts'
 
 export const NS = 'llm-ollama-cloud'
 export const DEFAULT_API_KEY_ENV = 'OLLAMA_API_KEY'
@@ -19,10 +19,31 @@ export const DEFAULT_GENERATE_MAX_TOKENS = 131_072
 
 export type TransportId = 'native' | 'openai-chat'
 
+export type AccountKind = 'cloud' | 'local'
+
 export interface AccountConfig {
   label?: string
   apiKeyEnv?: string
   apiKey?: string
+  kind?: AccountKind
+  apiBase?: string
+  fallbackOnly?: boolean
+}
+
+export interface BudgetGuardrailsConfig {
+  warnQuotaPercent?: number
+  dailyTokenLimit?: number | null
+  dailySpendUsdLimit?: number | null
+  sessionTokenLimit?: number | null
+  hardLimitAction?: 'warn' | 'block'
+}
+
+export interface ResolvedBudgetGuardrails {
+  warnQuotaPercent: number
+  dailyTokenLimit?: number
+  dailySpendUsdLimit?: number
+  sessionTokenLimit?: number
+  hardLimitAction: 'warn' | 'block'
 }
 
 export interface ModelAccountRule {
@@ -174,6 +195,18 @@ export interface Config {
   priceOverrides?: Record<string, ModelPriceOverride>
   /** Product user agent sent to Ollama Cloud. */
   userAgent?: string
+  /** Models pinned first in the picker, in this order. */
+  pinnedModels?: string[]
+  /** Models hidden from the picker; direct id resolution stays available. */
+  hiddenModels?: string[]
+  /** Tool glob patterns promoted ahead of other non-core tools. */
+  toolPriorityPatterns?: string[]
+  /** Tool glob patterns excluded before the 128-tool cap. */
+  toolExcludePatterns?: string[]
+  /** Soft and hard budget thresholds with deduplicated warnings. */
+  budgetGuardrails?: BudgetGuardrailsConfig
+  /** Web search/fetch cache TTL in seconds; 0 disables caching. */
+  webCacheTtlSec?: number
 }
 
 function markVolatile<T>(schema: T): T {
@@ -251,6 +284,9 @@ export const Config: z<Config> = z.object({
     label: z.string(),
     apiKeyEnv: z.string().role('credential-ref'),
     apiKey: z.string().role('secret'),
+    kind: z.union(['cloud', 'local']),
+    apiBase: z.string(),
+    fallbackOnly: z.boolean(),
   })).default([])),
   modelAccountRules: markVolatile(z.array(z.object({
     pattern: z.string(),
@@ -272,6 +308,18 @@ export const Config: z<Config> = z.object({
     cacheRead: z.number().min(0),
   })).default({})),
   userAgent: markVolatile(z.string().default(DEFAULT_USER_AGENT)),
+  pinnedModels: markVolatile(z.array(z.string()).default([])),
+  hiddenModels: markVolatile(z.array(z.string()).default([])),
+  toolPriorityPatterns: markVolatile(z.array(z.string()).default([])),
+  toolExcludePatterns: markVolatile(z.array(z.string()).default([])),
+  budgetGuardrails: markVolatile(z.object({
+    warnQuotaPercent: z.number().default(80),
+    dailyTokenLimit: z.number(),
+    dailySpendUsdLimit: z.number(),
+    sessionTokenLimit: z.number(),
+    hardLimitAction: z.union(['warn', 'block']).default('warn'),
+  }).default({})),
+  webCacheTtlSec: markVolatile(z.number()),
 })
 
 export interface ResolvedConfig {
@@ -332,6 +380,12 @@ export interface ResolvedConfig {
   planLabel: string
   priceOverrides: Readonly<Record<string, ModelPriceOverride>>
   userAgent: string
+  pinnedModels: readonly string[]
+  hiddenModels: readonly string[]
+  toolPriorityPatterns: readonly string[]
+  toolExcludePatterns: readonly string[]
+  budgetGuardrails: ResolvedBudgetGuardrails
+  webCacheTtlSec?: number
 }
 
 /** Read each volatile field through its live reference, if the loader installed one. */
@@ -528,6 +582,67 @@ export function fallbackChainList(value: unknown): FallbackChain[] {
   return out
 }
 
+export function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const item = entry.trim()
+    if (item !== '' && !out.includes(item)) out.push(item)
+  }
+  return out
+}
+
+export function resolveBudgetGuardrails(value: unknown): ResolvedBudgetGuardrails {
+  const raw = recordOf(value)
+  const warnQuotaPercent = integerInRange(raw.warnQuotaPercent, 10, 99) ?? 80
+  const positiveLimit = (entry: unknown): number | undefined => (
+    typeof entry === 'number' && Number.isFinite(entry) && entry > 0 ? entry : undefined
+  )
+  const dailyTokenLimit = positiveLimit(raw.dailyTokenLimit)
+  const dailySpendUsdLimit = positiveLimit(raw.dailySpendUsdLimit)
+  const sessionTokenLimit = positiveLimit(raw.sessionTokenLimit)
+  return {
+    warnQuotaPercent,
+    ...(dailyTokenLimit === undefined ? {} : { dailyTokenLimit }),
+    ...(dailySpendUsdLimit === undefined ? {} : { dailySpendUsdLimit }),
+    ...(sessionTokenLimit === undefined ? {} : { sessionTokenLimit }),
+    hardLimitAction: raw.hardLimitAction === 'block' ? 'block' : 'warn',
+  }
+}
+
+function accountList(value: unknown): AccountConfig[] {
+  if (!Array.isArray(value)) return []
+  const out: AccountConfig[] = []
+  for (const entry of value) {
+    const raw = recordOf(entry)
+    const kind: AccountKind = raw.kind === 'local' ? 'local' : 'cloud'
+    const label = typeof raw.label === 'string' ? raw.label.trim() : ''
+    const apiKeyEnv = typeof raw.apiKeyEnv === 'string' ? raw.apiKeyEnv.trim() : ''
+    const apiKey = typeof raw.apiKey === 'string' && raw.apiKey.trim() !== '' ? raw.apiKey.trim() : undefined
+    let apiBase: string | undefined
+    if (typeof raw.apiBase === 'string' && raw.apiBase.trim() !== '') {
+      const checked = checkEndpoint('apiBase', raw.apiBase)
+      if (!checked.ok) {
+        if (kind === 'local') continue
+      } else {
+        apiBase = checked.value
+      }
+    }
+    if (kind === 'local' && apiBase === undefined) continue
+    if (label === '' && apiKeyEnv === '' && apiKey === undefined && kind !== 'local') continue
+    out.push({
+      ...(label === '' ? {} : { label }),
+      ...(apiKeyEnv === '' ? {} : { apiKeyEnv }),
+      ...(apiKey === undefined ? {} : { apiKey }),
+      kind,
+      ...(apiBase === undefined ? {} : { apiBase }),
+      ...(raw.fallbackOnly === true ? { fallbackOnly: true } : {}),
+    })
+  }
+  return out
+}
+
 /** Normalize a raw config (possibly bypassing schemastery) into request facts. */
 export function resolveConfig(config: Config): ResolvedConfig {
   const apiKey = typeof config.apiKey === 'string' && config.apiKey.trim() !== ''
@@ -643,7 +758,7 @@ export function resolveConfig(config: Config): ResolvedConfig {
       && config.refreshMinutes <= 10_080
       ? config.refreshMinutes
       : 1440,
-    accounts: Array.isArray(config.accounts) ? config.accounts : [],
+    accounts: accountList(config.accounts),
     modelAccountRules: ruleList(config.modelAccountRules),
     stickySession: config.stickySession !== false,
     routingStrategy: config.routingStrategy === 'adaptive' ? 'adaptive' : 'ordered',
@@ -655,5 +770,16 @@ export function resolveConfig(config: Config): ResolvedConfig {
     userAgent: typeof config.userAgent === 'string' && config.userAgent !== ''
       ? config.userAgent
       : DEFAULT_USER_AGENT,
+    pinnedModels: stringList(config.pinnedModels),
+    hiddenModels: stringList(config.hiddenModels),
+    toolPriorityPatterns: stringList(config.toolPriorityPatterns),
+    toolExcludePatterns: stringList(config.toolExcludePatterns),
+    budgetGuardrails: resolveBudgetGuardrails(config.budgetGuardrails),
+    ...(typeof config.webCacheTtlSec === 'number'
+      && Number.isInteger(config.webCacheTtlSec)
+      && config.webCacheTtlSec >= 0
+      && config.webCacheTtlSec <= 86_400
+      ? { webCacheTtlSec: config.webCacheTtlSec }
+      : {}),
   }
 }

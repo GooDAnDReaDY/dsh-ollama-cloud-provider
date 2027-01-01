@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { BudgetTracker } from '../src/budget.ts'
+import { resolveConfig } from '../src/config.ts'
 import { quotaBars, windowRows, worstUsedPercent } from '../src/quota-model.ts'
 import { createUsageReader, normalizeBalance, normalizeUsage } from '../src/usage.ts'
 
@@ -225,6 +227,77 @@ test('usage reader caches a failed check and deduplicates concurrent reads', asy
   const cached = await reader.read()
   assert.equal(cached?.error !== undefined, true)
   assert.equal(calls, after)
+})
+
+test('soft daily token limit warns once per day and allows the request (#192 AC-1)', () => {
+  const config = resolveConfig({
+    budgetGuardrails: {
+      dailyTokenLimit: 100_000,
+      hardLimitAction: 'warn',
+    },
+  }).budgetGuardrails
+  const tracker = new BudgetTracker()
+  const at = new Date(2026, 0, 5, 12, 0).getTime()
+  const recorded = tracker.recordUsage(config, { at, tokens: 105_000 })
+  assert.equal(recorded.warnings.length, 1)
+  assert.match(recorded.warnings[0] ?? '', /105000.*100000/)
+  const first = tracker.checkBeforeRequest(config, { at, sessionId: 's1' })
+  assert.equal(first.allowed, true)
+  assert.deepEqual(first.warnings, [])
+  const second = tracker.checkBeforeRequest(config, { at: at + 60_000, sessionId: 's1' })
+  assert.equal(second.allowed, true)
+  assert.deepEqual(second.warnings, [])
+  const snapshot = tracker.snapshot(config, { at, sessionId: 's1' })
+  assert.equal(snapshot.dailyTokens, 105_000)
+  assert.equal(snapshot.warnings.length, 1)
+})
+
+test('invalid budget guardrail values fall back safely (#192 AC-3)', () => {
+  const resolved = resolveConfig({
+    budgetGuardrails: {
+      warnQuotaPercent: Number.NaN,
+      dailyTokenLimit: -5,
+      dailySpendUsdLimit: Number.NaN,
+      sessionTokenLimit: 0,
+      hardLimitAction: 'nonsense' as never,
+    },
+  }).budgetGuardrails
+  assert.equal(resolved.warnQuotaPercent, 80)
+  assert.equal(resolved.dailyTokenLimit, undefined)
+  assert.equal(resolved.dailySpendUsdLimit, undefined)
+  assert.equal(resolved.sessionTokenLimit, undefined)
+  assert.equal(resolved.hardLimitAction, 'warn')
+  const clamped = resolveConfig({
+    budgetGuardrails: { warnQuotaPercent: 150, hardLimitAction: 'block' },
+  }).budgetGuardrails
+  assert.equal(clamped.warnQuotaPercent, 80)
+  assert.equal(clamped.hardLimitAction, 'block')
+})
+
+test('session budget warning is not re-emitted after day rollover and sessions are bounded (#243)', () => {
+  const config = resolveConfig({
+    budgetGuardrails: { sessionTokenLimit: 100, hardLimitAction: 'warn' },
+  }).budgetGuardrails
+  const tracker = new BudgetTracker()
+  const day1 = new Date(2026, 0, 5, 12, 0).getTime()
+  const day2 = new Date(2026, 0, 6, 12, 0).getTime()
+  const first = tracker.recordUsage(config, { at: day1, sessionId: 'long-session', tokens: 150 })
+  assert.equal(first.warnings.length, 1)
+  const nextDay = tracker.checkBeforeRequest(config, { at: day2, sessionId: 'long-session' })
+  assert.equal(nextDay.allowed, true)
+  assert.deepEqual(nextDay.warnings, [])
+  const snapshot = tracker.snapshot(config, { at: day2, sessionId: 'long-session' })
+  assert.equal(snapshot.dailyTokens, 0)
+  assert.equal(snapshot.sessionTokens, 150)
+  assert.deepEqual(snapshot.warnings, [])
+
+  const unbounded = resolveConfig({ budgetGuardrails: {} }).budgetGuardrails
+  const many = new BudgetTracker()
+  for (let index = 0; index < 600; index += 1) {
+    many.recordUsage(unbounded, { at: day1, sessionId: `s-${index}`, tokens: 1 })
+  }
+  assert.equal(many.snapshot(unbounded, { at: day1, sessionId: 's-0' }).sessionTokens, 0)
+  assert.equal(many.snapshot(unbounded, { at: day1, sessionId: 's-599' }).sessionTokens, 1)
 })
 
 test('reports the local usage rate limit instead of an API outage (#144)', async () => {

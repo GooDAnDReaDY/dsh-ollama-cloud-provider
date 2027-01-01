@@ -94,6 +94,11 @@ graph LR
 - **Ping модели**: `POST /dsh-ollama/models/ping`, `/ollama ping <model>` и кнопка **Test** в карточке моделей отправляют минимальный запрос (`max_tokens: 16`, reasoning off, таймаут 15 с) с single-flight и лимитом 1 запрос в 3 с на модель; ответ содержит `accountLabel`, `transport`, `ttftMs`, `totalMs`, `httpStatus` и санитизированную ошибку; запись помечается `isProbe: true` и исключается из heatmap-аналитики (#208).
 - **Санитизированный диагностический бандл**: `GET /dsh-ollama/diagnostics`, `/ollama diag` и **Copy diagnostics** формируют allowlisted-отчёт ≤32 KiB с версиями, состоянием runtime/circuit/cooldown/кэша каталога и последними 10 метаданными запросов после двойной санитизации токенов, заголовков, локальных путей и приватных IP (#209).
 - **Переносимость конфигурации**: `GET /dsh-ollama/config/export` и `POST /dsh-ollama/config/import` (с `dryRun`-предпросмотром) переносят allowlisted JSON без API-ключей, токенов и локальных путей; импорт маппит `accountRules` по меткам существующих аккаунтов, валидирует URL SSRF-валидатором, отбрасывает секреты/неизвестные поля, отклоняет `__proto__`/`constructor`/`prototype` и ограничен 128 KiB (#202).
+- **Кэш web-поиска/загрузки**: bounded in-memory TTL-кэш на провайдера (100 записей; 600 с поиск / 900 с загрузка по умолчанию, `webCacheTtlSec: 0` отключает) с single-flight, обходом `fresh: true` и счётчиками `webSearchCalls`/`webFetchCalls`/`webCacheHits` в `/status` и `/analytics`; ошибки и невалидные URL не кэшируются (#199).
+- **Умный бюджет инструментов**: `toolPriorityPatterns` и `toolExcludePatterns` отбирают инструменты до лимита 128, защищая core harness tools; request-log/state/status отдают `toolsTotal`, `toolsSent`, `toolsDroppedCount`, `toolsDroppedSample`, а настройки показывают компактный бейдж отброшенных инструментов (#195).
+- **Закрепление и фильтрация моделей**: `pinnedModels` идут первыми, `hiddenModels` скрываются из пикера, но остаются доступны по прямому id/fallback-цепочкам; в настройках — Pin/Unpin, Hide/Show, поиск и фильтры All/Pinned/Coding/Vision/Thinking/Tools/128k+/Hidden (#198).
+- **Бюджетные guardrails**: `budgetGuardrails` предупреждает один раз в день/сессию по порогам токенов/оценочной стоимости и может заблокировать запрос до сети структурированной ошибкой с текущим/максимальным значением; редактируется в карточке квоты (#192).
+- **Гибридный пул cloud + local**: аккаунт может быть `kind: local` со своим `apiBase` и опциональным ключом, флагом `fallbackOnly`, коротким discovery `/api/tags` (`local/` префикс моделей), fallback при облачном 503 и нулевой стоимостью/пометкой `local`; link-local, metadata, embedded credentials и не-HTTP схемы по-прежнему запрещены (#193).
 - **Оценка стоимости**: тарификация по официальному прайс-листу Ollama Cloud, включая ночные скидки (off-peak rates) и возможность ручного переопределения цен на модель.
 - **Интерфейс в браузере (Web UI)**:
   - **Настройки → Ollama Cloud**: управление ключами, отображение баланса, пул аккаунтов, правила маршрутизации, allowlist моделей, выбор транспорта.
@@ -114,9 +119,9 @@ graph LR
 Установите опубликованный пакет из registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.50
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.51
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.51
 ```
 
 После установки перезапустите dsh (или DSH Desktop) и выберите **Ollama Cloud** в списке моделей.
@@ -130,6 +135,8 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 страниц (`id: ollama-cloud`). Используются `POST <apiBase>/api/web_search` и
 `POST <apiBase>/api/web_fetch` с тем же credential reference, что и чат. Редиректы запрещены,
 транспортный сбой повторяется один раз, результаты поиска ограничены 10, текст страницы — 256 KiB.
+
+Повторные вызовы обслуживает bounded in-memory TTL-кэш с single-flight и обходом `fresh: true`; счётчики `webSearchCalls`/`webFetchCalls`/`webCacheHits` видны в `/status` и `/analytics`, ошибки и невалидные URL не кэшируются (#199).
 
 ```yaml
 - id: web
@@ -152,9 +159,24 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
     streamIdleTimeoutMs: 300000
     visibleModels: []
     modelTransports: {}
+    # pinnedModels: [gpt-oss:120b]
+    # hiddenModels: [tiny:1b]
+    # toolPriorityPatterns: [mcp__critical__*]
+    # toolExcludePatterns: [mcp__noisy__*]
+    # webCacheTtlSec: 600            # 0 отключает web-кэш
+    # budgetGuardrails:
+    #   warnQuotaPercent: 80
+    #   dailyTokenLimit: null
+    #   dailySpendUsdLimit: null
+    #   sessionTokenLimit: null
+    #   hardLimitAction: warn       # warn | block
     accounts:
       - label: Work
         apiKeyEnv: OLLAMA_API_KEY_2
+      # - label: Local
+      #   kind: local
+      #   apiBase: http://127.0.0.1:11434
+      #   fallbackOnly: true
     activeAccount: ''              # метка для принудительного закрепления
     stickySession: true
     routingStrategy: ordered       # ordered | adaptive
@@ -203,6 +225,12 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 | `manualModels` | `[]` |
 | `modelOverrides` | `{}` |
 | `modelOrder` | `[]` |
+| `pinnedModels` | `[]` (закреплённые модели идут первыми) |
+| `hiddenModels` | `[]` (скрыты в пикере, но доступны по id) |
+| `toolPriorityPatterns` | `[]` |
+| `toolExcludePatterns` | `[]` |
+| `budgetGuardrails` | предупреждения выключены |
+| `webCacheTtlSec` | 600/900 по умолчанию (`0` отключает) |
 | `filterModelsByPlan` | `true` |
 | `contextWindow` | из метаданных модели |
 | `contextWindowOverrides` | `{}` |
@@ -212,7 +240,7 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 | `numCtx`, `keepAlive`, `stop` | значение провайдера |
 | `autoRefresh` | `true` |
 | `refreshMinutes` | `1440` (`0` — только при старте) |
-| `accounts` | `[]` |
+| `accounts` | `[]` (опционально `kind: local`, `apiBase`, `fallbackOnly`) |
 | `modelAccountRules` | `[]` |
 | `stickySession` | `true` |
 | `routingStrategy` | `ordered` (`ordered` \| `adaptive`) |
@@ -290,12 +318,6 @@ modelAccountRules:
 
 Хост также обслуживает `/dsh-ollama/config/export`, `/config/import`, `/models/ping` и `/diagnostics`: экспорт/диагностика защищены read-only Host/Origin и allowlist-санитизацией; импорт требует полный write guard и ограничен 128 KiB; ping модели — single-flight, лимит 3 с и таймаут 15 с.
 
-## Визуальная верификация
-
-Два положения прокрутки настроек Ollama Cloud в DSH Desktop (светлая тема): карточка моделей с кнопкой **Test**, авто-переключение транспорта, перенос конфигурации и санитизированная диагностика.
-
-![Настройки Ollama Cloud](media/visual-verification.png)
-
 ## Команды CLI
 
 ```bash
@@ -344,7 +366,7 @@ modelAccountRules:
 
 ## Ограничения
 
-- Только Ollama Cloud; локальный сервис `http://localhost:11434` данным плагином не регистрируется.
+- Облако используется по умолчанию; локальные серверы Ollama поддерживаются только как явные opt-in аккаунты `kind: local` с пользовательским `apiBase`; плагин не сканирует LAN и не управляет сервисом Ollama.
 - Эмбеддинги (embeddings) в облачном API не предоставляются.
 - Файловые вложения передаются текстовыми дескрипторами (handle), а не бинарными байтами.
 - Интерфейс требует web-профиль; в терминальном TUI доступны команда `/ollama` и маршрут модели.

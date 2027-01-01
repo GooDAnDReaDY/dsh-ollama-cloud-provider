@@ -24,7 +24,11 @@ export interface RequestOutcome {
   transportUsed?: string
   transportFallback?: boolean
   isProbe?: boolean
+  toolsTotal?: number
+  toolsSent?: number
   toolsDroppedCount?: number
+  toolsDroppedSample?: string[]
+  local?: boolean
 }
 
 export interface RecentRequestEntry {
@@ -34,6 +38,9 @@ export interface RecentRequestEntry {
   error?: string
   ttftMs?: number
   toolsDroppedCount: number
+  toolsTotal?: number
+  toolsSent?: number
+  toolsDroppedSample?: string[]
 }
 
 export interface ModelRequestHeatmap {
@@ -112,9 +119,15 @@ export function recordRequest(
           ...(outcome.transportUsed === undefined ? {} : { transportUsed: outcome.transportUsed }),
           ...(outcome.transportFallback === undefined ? {} : { transportFallback: outcome.transportFallback }),
           ...(outcome.isProbe === undefined ? {} : { isProbe: outcome.isProbe }),
+          ...(outcome.toolsTotal === undefined ? {} : { toolsTotal: outcome.toolsTotal }),
+          ...(outcome.toolsSent === undefined ? {} : { toolsSent: outcome.toolsSent }),
           ...(outcome.toolsDroppedCount === undefined || outcome.toolsDroppedCount <= 0
             ? {}
             : { toolsDroppedCount: outcome.toolsDroppedCount }),
+          ...(outcome.toolsDroppedSample === undefined || outcome.toolsDroppedSample.length === 0
+            ? {}
+            : { toolsDroppedSample: outcome.toolsDroppedSample.slice(0, 10) }),
+          ...(outcome.local === true ? { local: true } : {}),
         }),
   })}\n`
   queue = queue.then(async () => {
@@ -162,6 +175,9 @@ export async function readRecentRequests(limit = 10): Promise<RecentRequestEntry
     if (typeof model !== 'string' || model === '') continue
     const ttft = record.ttftMs
     const dropped = record.toolsDroppedCount
+    const total = record.toolsTotal
+    const sent = record.toolsSent
+    const sample = record.toolsDroppedSample
     entries.push({
       at,
       model,
@@ -171,6 +187,15 @@ export async function readRecentRequests(limit = 10): Promise<RecentRequestEntry
       toolsDroppedCount: typeof dropped === 'number' && Number.isFinite(dropped) && dropped > 0
         ? Math.trunc(dropped)
         : 0,
+      ...(typeof total === 'number' && Number.isFinite(total) && total >= 0 ? { toolsTotal: Math.trunc(total) } : {}),
+      ...(typeof sent === 'number' && Number.isFinite(sent) && sent >= 0 ? { toolsSent: Math.trunc(sent) } : {}),
+      ...(Array.isArray(sample)
+        ? {
+            toolsDroppedSample: sample
+              .filter((name): name is string => typeof name === 'string' && name !== '')
+              .slice(0, 10),
+          }
+        : {}),
     })
   }
   return entries.slice(-kept)

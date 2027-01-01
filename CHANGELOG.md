@@ -1,3 +1,26 @@
+## 0.1.51 (2027-01-01)
+
+### Added
+- Web search/fetch cache: per-provider bounded in-memory LRU/TTL cache (100 entries; defaults 600s search / 900s fetch, `webCacheTtlSec: 0` disables), normalized query/URL keys (URL fragments ignored), single-flight deduplication, `fresh: true` bypass, no caching for errors/invalid URLs, and `webSearchCalls` / `webFetchCalls` / `webCacheHits` counters exposed in `/status` and `/analytics` (#199).
+- Smart tool budgeting: `toolPriorityPatterns` and `toolExcludePatterns` glob rules applied before the 128-tool cap, core harness tools protected from broad exclusions, request-log/status/state telemetry (`toolsTotal`, `toolsSent`, `toolsDroppedCount`, `toolsDroppedSample`), and a Settings badge with the dropped sample (#195).
+- Model pinning and filtering: `pinnedModels` sort first in the DSH picker, `hiddenModels` are removed from the picker while staying resolvable by direct id/fallback chains, and Model rows gain Pin/Unpin, Hide/Show actions plus All/Pinned/Coding/Vision/Thinking/Tools/128k+/Hidden filters with search and counts (#198).
+- Budget guardrails: `budgetGuardrails` (`warnQuotaPercent`, `dailyTokenLimit`, `dailySpendUsdLimit`, `sessionTokenLimit`, `hardLimitAction: warn|block`) with estimated cost from published prices, deduplicated day/session warnings, pre-request structured blocking (current/limit/estimated) before network calls, UI fields and configurable quota warning threshold (#192).
+- Hybrid Ollama Cloud + local pool: account `kind: local`, own `apiBase` and optional key, `fallbackOnly` routing, opt-in local discovery via `/api/tags` with a 2s timeout and `local/` model prefix, cloud-503 fallback to a local backend, local zero-cost accounting and `local` request-log marker; local URLs still reject link-local, metadata, embedded credentials and non-HTTP schemes (#193).
+- Config portability now exports/imports real `pinnedModels`, `hiddenModels`, `toolPriorityPatterns`, `toolExcludePatterns` and `budgetGuardrails`.
+
+### UI/Settings
+- Settings: quota card edits budget guardrail thresholds/action and shows estimated daily usage; Models card adds capability filters, immediate Pin/Hide saving, tool priority/exclude patterns, web cache TTL and a compact tool-budget badge; Accounts card supports `Cloud`/`Local Ollama`, local API base URL and fallback-only toggle; EN/ZH locale keys added.
+
+### Security
+- Local backend URLs are validated with the shared endpoint guard (`checkEndpoint`) before config persistence and discovery; cloud endpoints keep all existing restrictions; local discovery only talks to explicitly configured URLs, never scans the LAN, and uses a short timeout.
+- Web cache is in-memory only and never stores failed requests; tool exclusions cannot accidentally remove core harness tools through broad globs.
+
+### Fixed
+- Tool cap telemetry now records total/sent/dropped counts and sample in request logs; state/status expose last request tool budget, budget snapshot and web cache counters.
+- Audit fixes: web fetch cache returns the current caller's URL even when normalized (fragmentless) keys hit (#242); `BudgetTracker` bounds tracked sessions (LRU 500) and keeps session-limit warning dedup independent from day rollover, cleaning stale warnings on day reset (#243); `pingModel` now honors budget guardrails before network calls, records ping usage, orders `fallbackOnly` local entries last, and reports structured local-model errors (#244); local catalog discovery resolves credential-backed API keys through the adapter/key pool and the scheduler (#245); local model requests with no eligible local backend return `MODEL_UNSUPPORTED` with zero fetch calls (#246); stale `local/` catalog metadata is purged on refresh (#247); rapid Settings Pin/Hide actions serialize saves and use the latest draft so rapid clicks cannot overwrite each other (#248); model rows now keep Pin/Hide/Test/Edit and transport controls in a dedicated wrapped action row so they no longer overlap (#250).
+
+355 tests.
+
 ## 0.1.50 (2026-12-29)
 
 ### Added

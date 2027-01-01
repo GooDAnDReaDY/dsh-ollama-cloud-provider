@@ -38,6 +38,7 @@ import { clearStatusCache, probeService, probeServiceCached } from './status.ts'
 import {
   cleanAccounts,
   cleanBooleanRecord,
+  cleanBudgetGuardrails,
   cleanFallbackChains,
   cleanModelAccountRules,
   cleanManualModels,
@@ -49,6 +50,7 @@ import {
   isCredentialRef,
   normalizeCredentialRef,
 } from './routes-values.ts'
+import { webCacheStats } from './web.ts'
 import { redactText, safeErrorMessage } from './sanitize.ts'
 import type { UsageRange, UsageReader } from './usage.ts'
 
@@ -360,6 +362,8 @@ function configOps(patch: Record<string, unknown>): Array<{ op: 'set' | 'unset';
   if ('retryMaxDelayMs' in patch) set('retryMaxDelayMs', patch.retryMaxDelayMs)
   if ('retryJitter' in patch) set('retryJitter', patch.retryJitter)
   if ('visibleModels' in patch) set('visibleModels', cleanStringArray(patch.visibleModels))
+  if ('pinnedModels' in patch) set('pinnedModels', cleanStringArray(patch.pinnedModels))
+  if ('hiddenModels' in patch) set('hiddenModels', cleanStringArray(patch.hiddenModels))
   if ('showAllModels' in patch) set('showAllModels', patch.showAllModels === true)
   if ('modelVisibility' in patch) set('modelVisibility', cleanBooleanRecord(patch.modelVisibility))
   if ('manualModels' in patch) set('manualModels', cleanManualModels(patch.manualModels))
@@ -401,6 +405,17 @@ function configOps(patch: Record<string, unknown>): Array<{ op: 'set' | 'unset';
   if ('planLabel' in patch) set('planLabel', patch.planLabel)
   if ('priceOverrides' in patch) set('priceOverrides', cleanPrices(patch.priceOverrides))
   if ('userAgent' in patch) set('userAgent', patch.userAgent)
+  if ('toolPriorityPatterns' in patch) set('toolPriorityPatterns', cleanStringArray(patch.toolPriorityPatterns))
+  if ('toolExcludePatterns' in patch) set('toolExcludePatterns', cleanStringArray(patch.toolExcludePatterns))
+  if ('budgetGuardrails' in patch) set('budgetGuardrails', cleanBudgetGuardrails(patch.budgetGuardrails))
+  if ('webCacheTtlSec' in patch) {
+    const raw = patch.webCacheTtlSec
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 86_400) {
+      set('webCacheTtlSec', raw)
+    } else if (raw === null || raw === undefined) {
+      set('webCacheTtlSec', undefined)
+    }
+  }
   return ops
 }
 
@@ -429,23 +444,29 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
   if (!keyInfo.configured) keyInfo = { ...keyInfo, configured: resolved.length > 0 }
 
   const usageByKey = new Map<string, UsageValue>()
-  await Promise.all([...new Set(resolved.map((entry) => entry.key))].map(async (key) => {
+  await Promise.all([...new Set(resolved.filter((entry) => entry.kind !== 'local').map((entry) => entry.key))].map(async (key) => {
     usageByKey.set(key, (await deps.usage.read(key)) ?? null)
   }))
   const usageByLabel = new Map<string, UsageValue>()
-  for (const entry of resolved) usageByLabel.set(entry.label ?? 'default', usageByKey.get(entry.key) ?? null)
+  for (const entry of resolved) {
+    usageByLabel.set(entry.label ?? 'default', entry.kind === 'local' ? null : usageByKey.get(entry.key) ?? null)
+  }
 
   const slots = [
-    { label: 'default', ref: config.apiKeyEnv, default: true },
+    { label: 'default', ref: config.apiKeyEnv, default: true, kind: 'cloud' as const, apiBase: '', fallbackOnly: false },
     ...config.accounts.map((account, index) => ({
       label: accountLabel(account.label, index),
       ref: typeof account.apiKeyEnv === 'string' ? account.apiKeyEnv.trim() : '',
       default: false,
+      kind: account.kind === 'local' ? 'local' as const : 'cloud' as const,
+      apiBase: typeof account.apiBase === 'string' ? account.apiBase : '',
+      fallbackOnly: account.fallbackOnly === true,
     })),
   ]
   let activeLabel = ''
   for (const entry of resolved) {
-    if (deps.adapter.accountHealth(entry.key) === undefined) {
+    const identity = entry.identity ?? entry.key
+    if (deps.adapter.accountHealth(identity) === undefined) {
       activeLabel = entry.label ?? 'default'
       break
     }
@@ -455,7 +476,10 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
   for (const slot of slots) {
     let configured = false
     let source = ''
-    if (slot.ref !== '' && credentials !== undefined) {
+    if (slot.kind === 'local') {
+      configured = true
+      source = 'local'
+    } else if (slot.ref !== '' && credentials !== undefined) {
       try {
         const info = await credentials.describe(credentialRef(slot.ref))
         configured = info.configured
@@ -470,9 +494,10 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
       configured = true
       source = hit.source
     }
-    const health = hit === undefined ? undefined : deps.adapter.accountHealth(hit.key)
-    const counters = hit === undefined ? { inFlight: 0, queued: 0 } : concurrencyOf(deps.adapter, hit.key)
-    const healthScore = hit === undefined ? null : deps.adapter.healthFor?.(hit.key).score ?? null
+    const identity = hit === undefined ? undefined : hit.identity ?? hit.key
+    const health = identity === undefined ? undefined : deps.adapter.accountHealth(identity)
+    const counters = identity === undefined ? { inFlight: 0, queued: 0 } : concurrencyOf(deps.adapter, identity)
+    const healthScore = identity === undefined ? null : deps.adapter.healthFor?.(identity).score ?? null
     accounts.push({
       ...slot,
       configured,
@@ -483,7 +508,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
       inFlight: counters.inFlight,
       queued: counters.queued,
       healthScore,
-      usage: hit === undefined ? null : usageByLabel.get(slot.label) ?? null,
+      usage: hit === undefined || slot.kind === 'local' ? null : usageByLabel.get(slot.label) ?? null,
     })
   }
 
@@ -493,6 +518,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
     const listed = await deps.adapter.listModels(PROVIDER, { unfiltered: true })
     models = listed.map((model) => {
       const meta = effectiveModel(model.id, config)
+      const local = model.id.startsWith('local/')
       return {
         id: model.id,
         name: model.name,
@@ -500,14 +526,19 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
         transport: meta.transport,
         contextWindow: meta.contextWindow,
         maxTokens: meta.maxTokens,
-        free: meta.free,
-        cost: priceFor(model.id, config.priceOverrides),
+        free: local || meta.free,
+        cost: local
+          ? { input: 0, output: 0, cacheRead: 0, free: true, priced: true }
+          : priceFor(model.id, config.priceOverrides),
         available: modelAvailable(model.id, config),
         input: meta.input,
         reasoning: meta.reasoning,
         defaultReasoning: meta.defaultReasoning ?? null,
         tools: meta.tools,
         visible: modelVisible(model.id, config),
+        pinned: config.pinnedModels.includes(model.id),
+        hidden: config.hiddenModels.includes(model.id),
+        local,
       }
     })
   } catch (error) {
@@ -517,7 +548,7 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
   }
 
   const displayEntry = resolved.find((entry) => (entry.label ?? 'default') === activeLabel) ?? resolved[0]
-  const usage = displayEntry === undefined
+  const usage = displayEntry === undefined || displayEntry.kind === 'local'
     ? null
     : usageByLabel.get(displayEntry.label ?? 'default') ?? null
   return {
@@ -528,6 +559,8 @@ async function buildState(ctx: Context, deps: RouteDeps): Promise<Record<string,
     usage: usage ?? null,
     routing: deps.adapter.routingTrace(),
     circuit: circuitOf(deps.adapter),
+    tools: deps.adapter.toolBudget?.() ?? null,
+    budget: deps.adapter.budgetStatus?.() ?? null,
     revision: settingsRevision(ctx),
     configWritable: typeof getSettings(ctx)?.mutate === 'function' && getSettings(ctx)?.writable !== false,
     ...(providerError === undefined ? {} : { providerError }),
@@ -786,11 +819,11 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
       })
       const concurrency = resolved.map((entry) => ({
         label: entry.label ?? 'default',
-        ...concurrencyOf(deps.adapter, entry.key),
+        ...concurrencyOf(deps.adapter, entry.identity ?? entry.key),
       }))
       const health = resolved.map((entry) => ({
         label: entry.label ?? 'default',
-        ...deps.adapter.healthFor?.(entry.key) ?? {
+        ...deps.adapter.healthFor?.(entry.identity ?? entry.key) ?? {
           samples: 0,
           errorRate: 0,
           ttftMs: null,
@@ -798,7 +831,17 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
           score: 100,
         },
       }))
-      json(res, 200, { ...probe, circuit: circuitOf(deps.adapter), concurrency, health })
+      const counters = webCacheStats()
+      json(res, 200, {
+        ...probe,
+        circuit: circuitOf(deps.adapter),
+        concurrency,
+        health,
+        tools: deps.adapter.toolBudget?.() ?? null,
+        budget: deps.adapter.budgetStatus?.() ?? null,
+        web: counters,
+        ...counters,
+      })
     } catch (error) {
       json(res, 200, {
         ok: false,
@@ -821,7 +864,9 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
         ? await readModelAnalytics(days, deps.config().priceOverrides)
         : await deps.analytics(days)
       const heatmap = deps.heatmap === undefined ? undefined : await deps.heatmap(days)
-      json(res, 200, heatmap === undefined ? report : { ...report, heatmap })
+      const counters = webCacheStats()
+      const payload = heatmap === undefined ? report : { ...report, heatmap }
+      json(res, 200, { ...payload, web: counters, ...counters })
     } catch (error) {
       json(res, 500, { error: error instanceof Error ? error.message : 'analytics failed' })
     }
@@ -880,7 +925,7 @@ export function applyRoutes(ctx: Context, web: WebServer, deps: RouteDeps): void
       json(res, 404, { error: 'unknown account' })
       return
     }
-    deps.adapter.clearAccountCooldowns?.(entry.key)
+    deps.adapter.clearAccountCooldowns?.(entry.identity ?? entry.key)
     await deps.adapter.flushCooldowns?.()
     json(res, 200, { ok: true, accountId })
   })

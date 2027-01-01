@@ -3,6 +3,7 @@ import type {
   ManualModel,
   ModelOverride,
   ModelPriceOverride,
+  ResolvedBudgetGuardrails,
   ResolvedConfig,
   RoutingStrategy,
   TransportId,
@@ -56,7 +57,13 @@ export interface PublicConfig {
   stop: readonly string[]
   autoRefresh: boolean
   refreshMinutes: number
-  accounts: ReadonlyArray<{ label: string; apiKeyEnv: string }>
+  accounts: ReadonlyArray<{
+    label: string
+    apiKeyEnv: string
+    kind?: 'cloud' | 'local'
+    apiBase?: string
+    fallbackOnly?: boolean
+  }>
   modelAccountRules: ReadonlyArray<{ pattern: string; account: string }>
   stickySession: boolean
   routingStrategy: RoutingStrategy
@@ -66,6 +73,12 @@ export interface PublicConfig {
   planLabel: string
   priceOverrides: Readonly<Record<string, ModelPriceOverride>>
   userAgent: string
+  pinnedModels: readonly string[]
+  hiddenModels: readonly string[]
+  toolPriorityPatterns: readonly string[]
+  toolExcludePatterns: readonly string[]
+  budgetGuardrails: ResolvedBudgetGuardrails
+  webCacheTtlSec: number | null
 }
 
 export function publicConfig(config: ResolvedConfig): PublicConfig {
@@ -119,6 +132,9 @@ export function publicConfig(config: ResolvedConfig): PublicConfig {
     accounts: config.accounts.map((account) => ({
       label: typeof account.label === 'string' ? account.label : '',
       apiKeyEnv: typeof account.apiKeyEnv === 'string' ? account.apiKeyEnv : '',
+      ...(account.kind === 'local' ? { kind: 'local' as const } : {}),
+      ...(typeof account.apiBase === 'string' ? { apiBase: sanitizeUrl(account.apiBase) } : {}),
+      ...(account.fallbackOnly === true ? { fallbackOnly: true } : {}),
     })),
     modelAccountRules: config.modelAccountRules.map((rule) => ({
       pattern: rule.pattern,
@@ -136,5 +152,11 @@ export function publicConfig(config: ResolvedConfig): PublicConfig {
     planLabel: config.planLabel,
     priceOverrides: config.priceOverrides,
     userAgent: config.userAgent,
+    pinnedModels: config.pinnedModels,
+    hiddenModels: config.hiddenModels,
+    toolPriorityPatterns: config.toolPriorityPatterns,
+    toolExcludePatterns: config.toolExcludePatterns,
+    budgetGuardrails: config.budgetGuardrails,
+    webCacheTtlSec: config.webCacheTtlSec ?? null,
   }
 }

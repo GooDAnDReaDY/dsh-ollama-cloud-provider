@@ -137,6 +137,78 @@ test('settings page renders localized quota labels and transport inherit', async
   }
 })
 
+test('settings page exposes budget guardrails, tool patterns, cache TTL, filters and pin action (#192, #195, #198)', async () => {
+  const saved: Array<Record<string, unknown>> = []
+  const page = await renderPage(sampleState(), (url, init) => {
+    if (url.includes('/dsh-ollama/config') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { patch?: Record<string, unknown> }
+      saved.push(body.patch ?? {})
+      return json({ ok: true })
+    }
+    return undefined
+  })
+  try {
+    const text = page.div.textContent ?? ''
+    for (const label of [
+      'Quota warning threshold (%)',
+      'Daily token limit',
+      'Daily estimated spend limit (USD)',
+      'Session token limit',
+      'Hard limit action',
+      'Tool priority patterns',
+      'Tool exclude patterns',
+      'Web cache TTL (sec)',
+      'All', 'Pinned', 'Coding', 'Vision', 'Thinking', 'Tools', '128k+', 'Hidden',
+    ]) {
+      assert.ok(text.includes(label), `expected ${label} in settings page`)
+    }
+    assert.ok(typeof (dictionaries.zh as Record<string, string>).dailyTokenLimit === 'string')
+    assert.ok(typeof (dictionaries.zh as Record<string, string>).filterVision === 'string')
+
+    const pinButton = page.div.querySelector('button[aria-label="model-1 Pin"]') as HTMLButtonElement | null
+    assert.ok(pinButton !== null)
+    await act(async () => {
+      pinButton.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    assert.ok(saved.some((patch) =>
+      Array.isArray(patch.pinnedModels) && (patch.pinnedModels as string[]).includes('model-1')))
+  } finally {
+    await page.restore()
+  }
+})
+
+test('rapid Pin and Hide clicks both persist without overwriting each other (#248)', async () => {
+  const saved: Array<Record<string, unknown>> = []
+  const page = await renderPage(sampleState(), (url, init) => {
+    if (url.includes('/dsh-ollama/config') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { patch?: Record<string, unknown> }
+      saved.push(body.patch ?? {})
+      return json({ ok: true })
+    }
+    return undefined
+  })
+  try {
+    const pin = page.div.querySelector('button[aria-label="model-1 Pin"]') as HTMLButtonElement | null
+    const hide = page.div.querySelector('button[aria-label="model-2 Hide"]') as HTMLButtonElement | null
+    assert.ok(pin !== null)
+    assert.ok(hide !== null)
+    await act(async () => {
+      pin.click()
+      hide.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    assert.ok(saved.length >= 2)
+    const last = saved[saved.length - 1]
+    assert.deepEqual(last?.pinnedModels, ['model-1'])
+    assert.deepEqual(last?.hiddenModels, ['model-2'])
+  } finally {
+    await page.restore()
+  }
+})
+
 test('settings page exposes model ping, portability and diagnostics actions (#208, #202, #209)', async () => {
   const calls: Array<{ url: string; method: string; body?: string }> = []
   const page = await renderPage(sampleState(), (url, init) => {

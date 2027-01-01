@@ -32,12 +32,23 @@ import { draftOf, draftPatch, mergeLoadedDraft, newAccountDraft, safeSame, type 
 import { CONFIG_CHANGED_EVENT } from './events.ts'
 import { creditsDetail, formatDate, formatTime } from './format.ts'
 import { accountMark, Field } from './settings-widgets.tsx'
-import { groupModels, reorderIds } from './model-groups.ts'
+import { filterModels, groupModels, reorderIds, type ModelFilterKey } from './model-groups.ts'
 import { ModelOverrideEditor } from './model-override-editor.tsx'
 import { PluginUpdateCard } from './update-card.tsx'
 import { UsageBars } from './usage-bars.tsx'
 
 let manualRowSeq = 0
+
+const MODEL_FILTERS: Array<{ key: ModelFilterKey; labelKey: string }> = [
+  { key: 'all', labelKey: 'filterAll' },
+  { key: 'pinned', labelKey: 'filterPinned' },
+  { key: 'coding', labelKey: 'filterCoding' },
+  { key: 'vision', labelKey: 'filterVision' },
+  { key: 'thinking', labelKey: 'filterThinking' },
+  { key: 'tools', labelKey: 'filterTools' },
+  { key: '128k', labelKey: 'filter128k' },
+  { key: 'hidden', labelKey: 'filterHidden' },
+]
 
 async function readFileText(file: File): Promise<string> {
   if (typeof file.text === 'function') return file.text()
@@ -68,6 +79,11 @@ export function ModelEntry(props: {
   pinging?: boolean
   pingResult?: ModelPingResult | null
   dragging?: boolean
+  pinned?: boolean
+  hidden?: boolean
+  onPin?: (pinned: boolean) => void
+  onHide?: (hidden: boolean) => void
+  actionsDisabled?: boolean
   t: (key: string) => string
 }): ReactNode {
   const {
@@ -84,6 +100,11 @@ export function ModelEntry(props: {
     pinging = false,
     pingResult = null,
     dragging,
+    pinned = false,
+    hidden = false,
+    onPin,
+    onHide,
+    actionsDisabled = false,
     t,
   } = props
   return (
@@ -115,23 +136,50 @@ export function ModelEntry(props: {
           ? <span className="ocl-badge" title={model.reasoning.join(', ')}> {t('reasoning')}</span>
           : null}
         {model.available ? null : <span className="ocl-badge ocl-badge-warn"> {t('unavailable')}</span>}
+        {model.local ? <span className="ocl-badge"> {t('local')}</span> : null}
+        {pinned ? <span className="ocl-badge"> {t('pinned')}</span> : null}
+        {hidden ? <span className="ocl-badge ocl-badge-warn"> {t('hidden')}</span> : null}
       </span>
-      <button type="button" className="ocl-button" disabled={pinging} onClick={onPing}>
-        {pinging ? t('pingingModel') : t('pingModel')}
-      </button>
-      <button type="button" className="ocl-button" onClick={onEdit}>{t('edit')}</button>
-      <select
-        className="ocl-select"
-        value={transport}
-        aria-label={t('transport')}
-        onChange={(event) => onTransport(event.target.value as TransportId | '')}
-      >
-        <option value="">{t('inherit')} ({model.transport})</option>
-        <option value="native">native</option>
-        <option value="openai-chat">openai-chat</option>
-      </select>
+      <div className="ocl-model-actions">
+        {onPin === undefined ? null : (
+          <button
+            type="button"
+            className="ocl-button"
+            disabled={actionsDisabled}
+            aria-label={`${model.id} ${pinned ? t('unpin') : t('pin')}`}
+            onClick={() => onPin(!pinned)}
+          >
+            {pinned ? t('unpin') : t('pin')}
+          </button>
+        )}
+        {onHide === undefined ? null : (
+          <button
+            type="button"
+            className="ocl-button"
+            disabled={actionsDisabled}
+            aria-label={`${model.id} ${hidden ? t('show') : t('hide')}`}
+            onClick={() => onHide(!hidden)}
+          >
+            {hidden ? t('show') : t('hide')}
+          </button>
+        )}
+        <button type="button" className="ocl-button" disabled={pinging} onClick={onPing}>
+          {pinging ? t('pingingModel') : t('pingModel')}
+        </button>
+        <button type="button" className="ocl-button" onClick={onEdit}>{t('edit')}</button>
+        <select
+          className="ocl-select"
+          value={transport}
+          aria-label={t('transport')}
+          onChange={(event) => onTransport(event.target.value as TransportId | '')}
+        >
+          <option value="">{t('inherit')} ({model.transport})</option>
+          <option value="native">native</option>
+          <option value="openai-chat">openai-chat</option>
+        </select>
+      </div>
       {pingResult === null ? null : (
-        <span className={`ocl-hint${pingResult.ok ? ' ocl-notice' : ' ocl-error'}`} role="status">
+        <span className={`ocl-hint ocl-model-ping${pingResult.ok ? ' ocl-notice' : ' ocl-error'}`} role="status">
           {pingResult.ok
             ? `OK · ${pingResult.accountLabel} · ${pingResult.transport} · TTFT ${pingResult.ttftMs ?? 0}ms · ${pingResult.totalMs}ms`
             : `FAIL · HTTP ${pingResult.httpStatus} · ${pingResult.errorSummary ?? t('failed')}`}
@@ -155,6 +203,7 @@ export function OllamaCloudSettingsPage(props: {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [search, setSearch] = useState('')
+  const [modelFilter, setModelFilter] = useState<ModelFilterKey>('all')
   const [dragId, setDragId] = useState<string | null>(null)
   const [editingModel, setEditingModel] = useState<string | null>(null)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
@@ -187,6 +236,9 @@ export function OllamaCloudSettingsPage(props: {
   const [importBusy, setImportBusy] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
   const importInput = useRef<HTMLInputElement | null>(null)
+  const draftRef = useRef<Draft | null>(null)
+  const modelSaveQueue = useRef<Promise<void>>(Promise.resolve())
+  draftRef.current = draft
 
   const load = useCallback(async (preserveDraft = false) => {
     setLoading(true)
@@ -212,8 +264,54 @@ export function OllamaCloudSettingsPage(props: {
   )
 
   const update = useCallback((patch: Partial<Draft>) => {
-    setDraft((current) => current === null ? current : { ...current, ...patch })
+    setDraft((current) => {
+      if (current === null) return current
+      const next = { ...current, ...patch }
+      draftRef.current = next
+      return next
+    })
   }, [])
+
+  const persistModelFlags = useCallback((next: { pinnedModels?: string[]; hiddenModels?: string[] }) => {
+    const base = draftRef.current
+    if (base === null) return
+    const pinnedModels = next.pinnedModels ?? base.pinnedModels
+    const hiddenModels = next.hiddenModels ?? base.hiddenModels
+    const optimistic = { ...base, pinnedModels, hiddenModels }
+    draftRef.current = optimistic
+    setDraft((current) => current === null ? current : { ...current, pinnedModels, hiddenModels })
+    modelSaveQueue.current = modelSaveQueue.current.then(async () => {
+      try {
+        await saveConfig({ pinnedModels, hiddenModels })
+        const nextState = await fetchState()
+        setState(nextState)
+        setOriginal((current) => current === null ? current : { ...current, pinnedModels, hiddenModels })
+        window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT))
+        setNotice(t('saved'))
+        setError(null)
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : t('saveFailed'))
+      }
+    })
+  }, [t])
+
+  const togglePinModel = useCallback((id: string, pinned: boolean) => {
+    const base = draftRef.current
+    if (base === null) return
+    const next = pinned
+      ? [...base.pinnedModels.filter((entry) => entry !== id), id]
+      : base.pinnedModels.filter((entry) => entry !== id)
+    persistModelFlags({ pinnedModels: next })
+  }, [persistModelFlags])
+
+  const toggleHiddenModel = useCallback((id: string, hidden: boolean) => {
+    const base = draftRef.current
+    if (base === null) return
+    const next = hidden
+      ? [...base.hiddenModels.filter((entry) => entry !== id), id]
+      : base.hiddenModels.filter((entry) => entry !== id)
+    persistModelFlags({ hiddenModels: next })
+  }, [persistModelFlags])
 
   const save = useCallback(async () => {
     if (draft === null) return
@@ -467,13 +565,20 @@ export function OllamaCloudSettingsPage(props: {
   const bars = quotaBars(report)
   const rows = windowRows(report)
   const worst = worstUsedPercent(report)
-  const quotaOpen = quotaOpenOverride ?? worst >= 80
+  const warnQuotaPercent = Math.max(10, Math.min(99, Number(draft.budgetWarnQuotaPercent) || 80))
+  const quotaOpen = quotaOpenOverride ?? worst >= warnQuotaPercent
   const discoverOpen = discoverOpenOverride ?? discoverError !== null
   const activeAccount = state.accounts.find((account) => account.active)
-  const filtered = state.models.filter((model) => search.trim() === ''
-    || model.id.toLowerCase().includes(search.trim().toLowerCase()))
+  const filtered = filterModels(state.models, {
+    search,
+    filter: modelFilter,
+    pinned: draft.pinnedModels,
+    hidden: draft.hiddenModels,
+  })
   const groups = groupModels(filtered, t('contextGroup'))
   const modelIds = state.models.map((model) => model.id)
+  const hiddenCount = state.models.filter((model) => draft.hiddenModels.includes(model.id)).length
+  const budgetWarnings = state.budget?.warnings ?? []
 
   const moveModel = (from: string, to: string): void => {
     if (from === to) return
@@ -531,6 +636,7 @@ export function OllamaCloudSettingsPage(props: {
 
       {error === null ? null : <div className="ocl-error">{error}</div>}
       {notice === null ? null : <div className="ocl-notice">{notice}</div>}
+      {budgetWarnings.length === 0 ? null : <div className="ocl-notice">{budgetWarnings[budgetWarnings.length - 1]}</div>}
 
       <details className="ocl-card" open>
         <summary className="ocl-card-title">
@@ -653,7 +759,15 @@ export function OllamaCloudSettingsPage(props: {
           >{t('refresh')}</button>
         </summary>
         {worst >= 95 ? <div className="ocl-error">{t('quotaExhausted')}</div> : null}
-        {worst >= 80 && worst < 95 ? <div className="ocl-notice">{t('quotaWarning')}</div> : null}
+        {worst >= warnQuotaPercent && worst < 95
+          ? (
+              <div className="ocl-notice">
+                {warnQuotaPercent === 80
+                  ? t('quotaWarning')
+                  : t('quotaWarningAt').replace('{percent}', String(warnQuotaPercent))}
+              </div>
+            )
+          : null}
         <UsageBars bars={bars} t={t} />
         {rows.length === 0 ? null : (
           <div className="ocl-table-scroll">
@@ -680,6 +794,30 @@ export function OllamaCloudSettingsPage(props: {
           </div>
         )}
         <p className="ocl-hint">{t('quotaHint')}</p>
+        <p className="ocl-hint">{t('budgetGuardrailsHint')}</p>
+        <div className="ocl-grid">
+          <Field label={t('warnQuotaPercent')} type="number" value={draft.budgetWarnQuotaPercent} onChange={(value) => update({ budgetWarnQuotaPercent: value })} />
+          <Field label={t('dailyTokenLimit')} type="number" value={draft.budgetDailyTokenLimit} onChange={(value) => update({ budgetDailyTokenLimit: value })} />
+          <Field label={t('dailySpendUsdLimit')} type="number" value={draft.budgetDailySpendUsdLimit} onChange={(value) => update({ budgetDailySpendUsdLimit: value })} />
+          <Field label={t('sessionTokenLimit')} type="number" value={draft.budgetSessionTokenLimit} onChange={(value) => update({ budgetSessionTokenLimit: value })} />
+          <label className="ocl-field">
+            <span className="ocl-label">{t('hardLimitAction')}</span>
+            <select
+              className="ocl-select"
+              aria-label={t('hardLimitAction')}
+              value={draft.budgetHardLimitAction}
+              onChange={(event) => update({ budgetHardLimitAction: event.target.value === 'block' ? 'block' : 'warn' })}
+            >
+              <option value="warn">{t('hardLimitWarn')}</option>
+              <option value="block">{t('hardLimitBlock')}</option>
+            </select>
+          </label>
+        </div>
+        {state.budget === null || state.budget === undefined ? null : (
+          <p className="ocl-hint">
+            {t('budgetUsage')}: {Math.trunc(state.budget.dailyTokens)} {t('tokens')} · ${state.budget.dailySpendUsd.toFixed(2)} (estimated)
+          </p>
+        )}
       </details>
 
       <details className="ocl-card">
@@ -736,6 +874,49 @@ export function OllamaCloudSettingsPage(props: {
                       : null}
                   </>
                 )}
+              </div>
+              <div className="ocl-row">
+                <select
+                  className="ocl-select"
+                  aria-label={`${rowLabel} ${t('accountKind')}`}
+                  value={account.kind}
+                  onChange={(event) => {
+                    const kind = event.target.value === 'local' ? 'local' as const : 'cloud' as const
+                    const accounts = draft.accounts.map((entry, position) =>
+                      position === index ? { ...entry, kind } : entry)
+                    update({ accounts })
+                  }}
+                >
+                  <option value="cloud">{t('accountKindCloud')}</option>
+                  <option value="local">{t('accountKindLocal')}</option>
+                </select>
+                {account.kind === 'local' ? (
+                  <>
+                    <input
+                      className="ocl-input"
+                      placeholder="http://127.0.0.1:11434"
+                      aria-label={`${rowLabel} ${t('accountApiBase')}`}
+                      value={account.apiBase}
+                      onChange={(event) => {
+                        const accounts = draft.accounts.map((entry, position) =>
+                          position === index ? { ...entry, apiBase: event.target.value } : entry)
+                        update({ accounts })
+                      }}
+                    />
+                    <label className="ocl-row">
+                      <input
+                        type="checkbox"
+                        checked={account.fallbackOnly}
+                        onChange={(event) => {
+                          const accounts = draft.accounts.map((entry, position) =>
+                            position === index ? { ...entry, fallbackOnly: event.target.checked } : entry)
+                          update({ accounts })
+                        }}
+                      />
+                      <span>{t('accountFallbackOnly')}</span>
+                    </label>
+                  </>
+                ) : null}
               </div>
               {known?.usage?.report === undefined
                 ? <p className="ocl-hint">{t('noUsage')}</p>
@@ -1032,6 +1213,8 @@ export function OllamaCloudSettingsPage(props: {
         <summary className="ocl-card-title">
           {t('models')}
           <span className="ocl-badge">{state.models.length} {t('modelCount')}</span>
+          <span className="ocl-badge">{filtered.length}/{state.models.length}</span>
+          <span className="ocl-badge">{t('hidden')}: {hiddenCount}</span>
           <button type="button" className="ocl-button" onClick={(event) => { event.stopPropagation(); void reloadModels() }}>
             {t('refresh')}
           </button>
@@ -1051,6 +1234,19 @@ export function OllamaCloudSettingsPage(props: {
           </button>
         </summary>
         <p className="ocl-hint">{t('modelsHint')}</p>
+        {state.tools === null || state.tools === undefined || state.tools.toolsDroppedCount <= 0 ? null : (
+          <details className="ocl-model-section">
+            <summary className="ocl-row">
+              <span className="ocl-badge ocl-badge-warn">
+                {t('toolsBudgetBadge')
+                  .replace('{sent}', String(state.tools.toolsSent))
+                  .replace('{total}', String(state.tools.toolsTotal))
+                  .replace('{dropped}', String(state.tools.toolsDroppedCount))}
+              </span>
+            </summary>
+            <p className="ocl-hint">{state.tools.toolsDroppedSample.join(', ')}</p>
+          </details>
+        )}
         <label className="ocl-row">
           <input
             type="checkbox"
@@ -1074,6 +1270,24 @@ export function OllamaCloudSettingsPage(props: {
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
+        <div className="ocl-row ocl-filterChips">
+          {MODEL_FILTERS.map((entry) => (
+            <button
+              key={entry.key}
+              type="button"
+              className={`ocl-button${modelFilter === entry.key ? ' ocl-button-primary' : ''}`}
+              aria-pressed={modelFilter === entry.key}
+              onClick={() => setModelFilter(entry.key)}
+            >
+              {t(entry.labelKey)}
+            </button>
+          ))}
+        </div>
+        <div className="ocl-grid">
+          <Field label={t('toolPriorityPatterns')} hint={t('toolPriorityPatternsHint')} value={draft.toolPriorityPatterns} onChange={(value) => update({ toolPriorityPatterns: value })} />
+          <Field label={t('toolExcludePatterns')} hint={t('toolExcludePatternsHint')} value={draft.toolExcludePatterns} onChange={(value) => update({ toolExcludePatterns: value })} />
+          <Field label={t('webCacheTtlSec')} hint={t('webCacheTtlHint')} type="number" value={draft.webCacheTtlSec} onChange={(value) => update({ webCacheTtlSec: value })} />
+        </div>
         <div className="ocl-models">
           {filtered.length === 0
             ? <p className="ocl-hint">{t('modelsEmpty')}</p>
@@ -1108,6 +1322,11 @@ export function OllamaCloudSettingsPage(props: {
                       onPing={() => { void handlePingModel(model.id) }}
                       pinging={pingingModels[model.id] === true}
                       pingResult={pingResults[model.id] ?? null}
+                      pinned={draft.pinnedModels.includes(model.id)}
+                      hidden={draft.hiddenModels.includes(model.id)}
+                      actionsDisabled={!configWritable}
+                      onPin={(pinned) => togglePinModel(model.id, pinned)}
+                      onHide={(hidden) => toggleHiddenModel(model.id, hidden)}
                       onVisible={(visible) => toggleModel(model.id, visible)}
                       onTransport={(transport) => {
                         const next = { ...draft.modelTransports }

@@ -9,6 +9,7 @@ import { CONTEXT_WINDOW_EXCEEDED_CODE, type GenerateOptions } from '@deepseek-ai
 import { clearCatalogCache, effectiveModel, modelAvailable, modelVisible, refreshCatalog, sortForPicker } from '../src/catalog.ts'
 import { GENERATED_MODELS } from '../src/models.generated.ts'
 import {
+  cleanAccounts,
   cleanBooleanRecord,
   cleanModelOverrides,
   cleanNumberRecord,
@@ -596,4 +597,73 @@ test('split timeouts clamp invalid values and keep attemptTimeoutMs fallback (#2
   assert.equal(explicit.maxAttemptTimeoutMs, 9_000)
   assert.equal(explicit.maxConcurrentPerAccount, 3)
   assert.equal(explicit.queueTimeoutMs, 4_000)
+})
+
+test('pinned models sort first and hidden models stay directly resolvable (#198 AC-1, AC-2, AC-4)', async () => {
+  clearCatalogCache()
+  const pinsConfig = resolveConfig({
+    apiKey: 'k',
+    apiBase: 'https://pinned-models.example',
+    showAllModels: true,
+    pinnedModels: ['beta:1b', 'missing:1b'],
+    hiddenModels: ['gamma:1b'],
+  })
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const href = String(input)
+    const body = href.includes('/api/tags')
+      ? { models: [] }
+      : {
+          models: [
+            { slug: 'alpha:1b', display_name: 'Alpha', context_window: 4096, visibility: 'list', supported_in_api: true },
+            { slug: 'beta:1b', display_name: 'Beta', context_window: 4096, visibility: 'list', supported_in_api: true },
+            { slug: 'gamma:1b', display_name: 'Gamma', context_window: 4096, visibility: 'list', supported_in_api: true },
+          ],
+        }
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch
+  const ids = await refreshCatalog(pinsConfig, fakeFetch, true)
+  assert.deepEqual(sortForPicker(ids, pinsConfig), ['beta:1b', 'alpha:1b'])
+  assert.equal(modelVisible('gamma:1b', pinsConfig), false)
+  assert.ok(ids.includes('gamma:1b'))
+  assert.equal(effectiveModel('gamma:1b', pinsConfig).id, 'gamma:1b')
+  clearCatalogCache()
+})
+
+test('invalid budget guardrails are ignored safely (#192 AC-3)', () => {
+  const resolved = resolveConfig({
+    budgetGuardrails: {
+      warnQuotaPercent: -10,
+      dailyTokenLimit: -1,
+      dailySpendUsdLimit: Number.NaN,
+      sessionTokenLimit: Number.POSITIVE_INFINITY,
+      hardLimitAction: 'invalid' as never,
+    },
+  })
+  assert.equal(resolved.budgetGuardrails.warnQuotaPercent, 80)
+  assert.equal(resolved.budgetGuardrails.dailyTokenLimit, undefined)
+  assert.equal(resolved.budgetGuardrails.dailySpendUsdLimit, undefined)
+  assert.equal(resolved.budgetGuardrails.sessionTokenLimit, undefined)
+  assert.equal(resolved.budgetGuardrails.hardLimitAction, 'warn')
+  assert.equal(resolved.budgetGuardrails.dailySpendUsdLimit, undefined)
+  assert.ok(resolved.apiBase.startsWith('https://'))
+})
+
+test('local backend URLs reject link-local and metadata targets (#193 AC-3)', () => {
+  const config = resolveConfig({
+    apiKey: 'k',
+    accounts: [
+      { label: 'meta', kind: 'local', apiBase: 'http://169.254.169.254/latest/meta-data' },
+      { label: 'mapped', kind: 'local', apiBase: 'http://[::ffff:169.254.169.254]/latest/meta-data' },
+      { label: 'local', kind: 'local', apiBase: 'http://127.0.0.1:11434' },
+    ],
+  })
+  assert.deepEqual(config.accounts.map((account) => account.label), ['local'])
+  assert.equal(config.accounts[0]?.kind, 'local')
+  assert.throws(
+    () => cleanAccounts([{ label: 'meta', kind: 'local', apiBase: 'http://169.254.169.254/latest/meta-data' }]),
+    /link-local/,
+  )
 })

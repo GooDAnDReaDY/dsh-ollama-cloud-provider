@@ -229,3 +229,38 @@ test('probe requests carry isProbe and stay out of heatmap analytics (#208, #209
     await rm(home, { recursive: true }).catch((err: unknown) => { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err })
   }
 })
+
+test('request log persists tool budget telemetry fields (#195 AC-4)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-ollama-tools-log-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const at = new Date(2026, 0, 5, 14, 30).getTime()
+  try {
+    recordRequest('ollama-cloud', 'm', at, undefined, 'default', 'default', {
+      ok: true,
+      latencyMs: 100,
+      toolsTotal: 140,
+      toolsSent: 128,
+      toolsDroppedCount: 12,
+      toolsDroppedSample: ['tool-128', 'tool-129'],
+      local: true,
+    })
+    await flushRequestLog()
+    const recent = await readRecentRequests(10)
+    assert.equal(recent[0]?.toolsTotal, 140)
+    assert.equal(recent[0]?.toolsSent, 128)
+    assert.equal(recent[0]?.toolsDroppedCount, 12)
+    assert.deepEqual(recent[0]?.toolsDroppedSample, ['tool-128', 'tool-129'])
+    const lines = (await readFile(requestLogPath(), 'utf8')).trim().split('\n')
+    const parsed = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>
+    assert.equal(parsed.toolsTotal, 140)
+    assert.equal(parsed.toolsSent, 128)
+    assert.equal(parsed.toolsDroppedCount, 12)
+    assert.deepEqual(parsed.toolsDroppedSample, ['tool-128', 'tool-129'])
+    assert.equal(parsed.local, true)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true }).catch((err: unknown) => { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err })
+  }
+})

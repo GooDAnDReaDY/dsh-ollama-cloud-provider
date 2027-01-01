@@ -42,3 +42,51 @@ export function reorderIds(order: readonly string[], ids: readonly string[], fro
   base.splice(insertAt, 0, moved)
   return base
 }
+
+export type ModelFilterKey = 'all' | 'pinned' | 'coding' | 'vision' | 'thinking' | 'tools' | '128k' | 'hidden'
+
+export interface ModelFilterOptions {
+  readonly search?: string
+  readonly filter?: ModelFilterKey
+  readonly pinned?: readonly string[]
+  readonly hidden?: readonly string[]
+}
+
+export function isCodingModel(model: ModelRow): boolean {
+  const text = `${model.id} ${model.name}`
+  return /(?:coder|code|devstral|starcoder|codex|deepseek|qwen)/i.test(text)
+}
+
+export function filterModels(
+  models: readonly ModelRow[],
+  options: ModelFilterOptions = {},
+): ModelRow[] {
+  const needle = (options.search ?? '').trim().toLowerCase()
+  const filter = options.filter ?? 'all'
+  const pinned = options.pinned ?? []
+  const hidden = options.hidden ?? []
+  return models.filter((model) => {
+    if (needle !== ''
+      && !model.id.toLowerCase().includes(needle)
+      && !model.name.toLowerCase().includes(needle)) return false
+    switch (filter) {
+      case 'pinned':
+        return pinned.includes(model.id)
+      case 'coding':
+        return isCodingModel(model)
+      case 'vision':
+        return model.input.includes('image')
+      case 'thinking':
+        return model.reasoning.length > 0 || model.defaultReasoning !== null
+      case 'tools':
+        return model.tools
+      case '128k':
+        return model.contextWindow >= 131_072
+      case 'hidden':
+        return hidden.includes(model.id)
+      case 'all':
+      default:
+        return true
+    }
+  })
+}

@@ -1,11 +1,28 @@
 const DISCOVERY_TIMEOUT_MS = 15_000
+const LOCAL_DISCOVERY_TIMEOUT_MS = 2_000
 const MAX_DISCOVERY_BYTES = 1_000_000
 
 import { lookup } from 'node:dns/promises'
 import { request } from 'node:https'
 import { isIP } from 'node:net'
 
+import { bestEffortFailed } from './best-effort.ts'
+import { checkEndpoint } from './endpoints.ts'
 import { sanitizeUrl } from './sanitize.ts'
+
+const localModels = new Map<string, readonly string[]>()
+
+export function localModelsFor(base: string): readonly string[] | undefined {
+  return localModels.get(base.replace(/\/+$/, ''))
+}
+
+export function rememberLocalModels(base: string, models: readonly string[]): void {
+  localModels.set(base.replace(/\/+$/, ''), [...models])
+}
+
+export function clearLocalModels(): void {
+  localModels.clear()
+}
 
 export interface DiscoveryOptions {
   /** Test seam only; production discovery rejects private, loopback and HTTP targets. */
@@ -230,4 +247,54 @@ export async function discoverModels(
     }
   }
   return { base, models: [...new Set(idsOf(payload))] }
+}
+
+/**
+ * Discover an explicitly configured local/LAN Ollama backend via `/api/tags`.
+ * URL validation still refuses link-local/metadata targets, embedded
+ * credentials and non-HTTP schemes; discovery uses a short timeout so an
+ * offline local server never blocks DSH startup.
+ */
+export async function discoverLocalModels(
+  rawBase: string,
+  key = '',
+  fetchImpl: typeof fetch = fetch,
+): Promise<DiscoveryResult> {
+  const checked = checkEndpoint('apiBase', rawBase)
+  if (!checked.ok || checked.value === undefined) {
+    throw new DiscoveryError(checked.error ?? 'invalid local endpoint')
+  }
+  const base = checked.value.replace(/\/+$/, '')
+  const budget = AbortSignal.timeout(LOCAL_DISCOVERY_TIMEOUT_MS)
+  let response: Response
+  try {
+    response = await fetchImpl(`${base}/api/tags`, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        ...(key === '' ? {} : { authorization: `Bearer ${key}` }),
+      },
+      redirect: 'error',
+      signal: budget,
+    })
+  } catch (error) {
+    throw new DiscoveryError(`could not reach local endpoint: ${error instanceof Error ? error.message : 'failed'}`, undefined)
+  }
+  if (!response.ok) {
+    try {
+      await response.body?.cancel()
+    } catch (error) {
+      bestEffortFailed('local discovery response cancel failed', error)
+    }
+    throw new DiscoveryError(`local endpoint answered ${response.status}`, response.status)
+  }
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch {
+    throw new DiscoveryError('local endpoint returned invalid JSON')
+  }
+  const models = [...new Set(idsOf(payload))]
+  rememberLocalModels(base, models)
+  return { base, models }
 }

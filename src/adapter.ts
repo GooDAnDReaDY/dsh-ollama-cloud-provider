@@ -23,6 +23,7 @@ import {
 import { probeAccountKeys, type AccountProbeRow } from './account-probe.ts'
 import { matchModelAccount, orderKeysForModel } from './account-rules.ts'
 import { bestEffortFailed } from './best-effort.ts'
+import { BudgetTracker, budgetBlockMessage, type BudgetSnapshot } from './budget.ts'
 import { createAttemptBudget } from './attempt.ts'
 import { recordCalibratedContextWindow } from './catalog-cache.ts'
 import { CircuitBreaker, type CircuitSnapshot } from './circuit-breaker.ts'
@@ -37,6 +38,7 @@ import {
 } from './catalog.ts'
 import type { ResolvedConfig, TransportId } from './config.ts'
 import type { KeyResolver, ResolvedKey } from './credentials.ts'
+import { localModelsFor } from './discovery.ts'
 import { classifyResponseError, parseContextLimit } from './errors.ts'
 import { effectiveNumCtx } from './context-override.ts'
 import { hasImages, resolveImages, type ImageMap } from './images.ts'
@@ -52,7 +54,7 @@ import {
   matchFallbackChain,
   type AccountHealthSnapshot,
 } from './routing.ts'
-import { limitTools, toolCapWarning } from './tools.ts'
+import { limitToolsDetailed, toolCapWarning } from './tools.ts'
 import { parseNativeStream } from './transports/native.ts'
 import { parseChatStream } from './transports/openai-chat.ts'
 
@@ -86,6 +88,13 @@ export interface ModelPingResult {
   readonly errorSummary?: string
 }
 
+export interface ToolBudgetSnapshot {
+  readonly toolsTotal: number
+  readonly toolsSent: number
+  readonly toolsDroppedCount: number
+  readonly toolsDroppedSample: string[]
+}
+
 export interface OllamaCloudAdapterDeps {
   readonly config: () => ResolvedConfig
   readonly resolveKey: KeyResolver
@@ -107,6 +116,8 @@ export interface OllamaCloudAdapterDeps {
   readonly stickyPath?: string
   /** Receives a one-time warning when the provider tool limit drops tools. */
   readonly warn?: (message: string) => void
+  /** Optional host notification sink for budget guardrail warnings. */
+  readonly notify?: (message: string, level?: 'warn' | 'error') => void
   /** Diagnostic tool-call repair logging without prompt content. */
   readonly debug?: (message: string) => void
   /** Test seam for the account probe timeout. */
@@ -153,7 +164,7 @@ interface RunModelContext {
   readonly runStartedAt: number
   readonly transportOverride?: TransportId
   readonly transportFallback: boolean
-  readonly droppedTools: number
+  readonly toolBudget: ToolBudgetSnapshot
 }
 
 const FALLBACK_ELIGIBLE_CODES = new Set([
@@ -229,8 +240,10 @@ export class OllamaCloudAdapter extends LlmAdapter {
   private readonly breaker: CircuitBreaker
   private readonly health = new AccountHealthTracker()
   private readonly transportCache = new Map<string, { transport: TransportId; until: number }>()
+  private readonly budget = new BudgetTracker()
   private readonly now: () => number
   private warnedTools = false
+  private lastToolBudget: ToolBudgetSnapshot | undefined
 
   constructor(private readonly deps: OllamaCloudAdapterDeps) {
     super()
@@ -253,6 +266,19 @@ export class OllamaCloudAdapter extends LlmAdapter {
   /** Current upstream circuit-breaker state for health/status surfaces. */
   circuitState(): CircuitSnapshot {
     return this.breaker.snapshot()
+  }
+
+  /** Last request's tool-budget telemetry for settings/status. */
+  toolBudget(): ToolBudgetSnapshot | undefined {
+    return this.lastToolBudget
+  }
+
+  /** Current in-memory budget usage for the given session. */
+  budgetStatus(sessionId?: string): BudgetSnapshot {
+    return this.budget.snapshot(
+      this.deps.config().budgetGuardrails,
+      sessionId === undefined ? {} : { sessionId },
+    )
   }
 
   /** In-flight and queued request counts for one resolved key. */
@@ -281,7 +307,17 @@ export class OllamaCloudAdapter extends LlmAdapter {
     opts?: { unfiltered?: boolean },
   ): Promise<readonly LlmModelInfo[]> {
     const config = this.deps.config()
-    const discovered = await refreshCatalog(config, this.fetchImpl)
+    const discovered = await refreshCatalog(config, this.fetchImpl, false, async (account) => {
+      const entries = this.deps.resolveKeys !== undefined
+        ? await this.deps.resolveKeys(PROVIDER)
+        : [await this.deps.resolveKey(PROVIDER)]
+      const normalizedBase = account.apiBase.replace(/\/+$/, '')
+      const hit = entries.find((entry) => entry.kind === 'local' && (
+        entry.label === account.label
+        || (entry.apiBase !== undefined && entry.apiBase.replace(/\/+$/, '') === normalizedBase)
+      ))
+      return hit?.key
+    })
     const ids = [...new Set([
       ...discovered,
       ...config.manualModels.map((model) => model.id),
@@ -345,12 +381,38 @@ export class OllamaCloudAdapter extends LlmAdapter {
       ?? ((provider, model, purpose, account, reason, outcome) =>
         defaultRecordRequest(provider, model, outcome?.at ?? Date.now(), purpose, account, reason, outcome))
     const runStartedAt = this.now()
+    const sessionId = options.sessionId === undefined ? 'default' : String(options.sessionId)
     this.breaker.configure({
       enabled: config.circuitBreakerEnabled,
       failureThreshold: config.circuitBreakerFailureThreshold,
       failureWindowMs: config.circuitBreakerWindowMs,
       openDurationMs: config.circuitBreakerOpenMs,
     })
+    const budgetCheck = this.budget.checkBeforeRequest(config.budgetGuardrails, {
+      at: runStartedAt,
+      sessionId,
+    })
+    for (const warning of budgetCheck.warnings) this.emitBudgetWarning(warning)
+    if (!budgetCheck.allowed && budgetCheck.violation !== undefined) {
+      const error = new LlmError(budgetBlockMessage(budgetCheck.violation), 'QUOTA')
+      record(options.provider, options.model, options.purpose, 'default', 'default', {
+        at: runStartedAt,
+        ok: false,
+        latencyMs: 0,
+        error: 'BUDGET_LIMIT',
+      })
+      this.pushTrace({
+        at: this.now(),
+        provider: options.provider,
+        model: options.model,
+        account: 'default',
+        reason: 'default',
+        fallback: false,
+        ok: false,
+        error: 'BUDGET_LIMIT',
+      })
+      throw error
+    }
     if (!this.breaker.allow()) {
       const snapshot = this.breaker.snapshot()
       const waitSec = Math.max(1, snapshot.retryAfterSec)
@@ -394,11 +456,25 @@ export class OllamaCloudAdapter extends LlmAdapter {
         images = await resolveImages(options, store, options.signal)
       }
       let bodyOptions: GenerateOptions = options
-      let droppedTools = 0
+      let toolBudget: ToolBudgetSnapshot = {
+        toolsTotal: 0,
+        toolsSent: 0,
+        toolsDroppedCount: 0,
+        toolsDroppedSample: [],
+      }
       if (options.tools !== undefined) {
-        const limited = limitTools(options.tools) ?? []
-        droppedTools = Math.max(0, options.tools.length - limited.length)
-        if (!this.warnedTools) {
+        const selection = limitToolsDetailed(options.tools, {
+          priorityPatterns: config.toolPriorityPatterns,
+          excludePatterns: config.toolExcludePatterns,
+        })
+        const limited = selection.tools ?? []
+        toolBudget = {
+          toolsTotal: selection.total,
+          toolsSent: selection.sent,
+          toolsDroppedCount: selection.droppedCount,
+          toolsDroppedSample: selection.droppedSample,
+        }
+        if (!this.warnedTools && selection.droppedCount > 0) {
           const warning = toolCapWarning(options.tools, limited)
           if (warning !== undefined) {
             this.warnedTools = true
@@ -407,6 +483,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
         }
         bodyOptions = { ...options, tools: limited }
       }
+      this.lastToolBudget = toolBudget
 
       const requestedModel = options.model
       const candidates: string[] = [requestedModel]
@@ -452,7 +529,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
             runStartedAt,
             ...(transportOverride === undefined ? {} : { transportOverride }),
             transportFallback,
-            droppedTools,
+            toolBudget,
           })
           let step = await attempt.next()
           while (!step.done) {
@@ -510,9 +587,11 @@ export class OllamaCloudAdapter extends LlmAdapter {
       runStartedAt,
       transportOverride,
       transportFallback,
-      droppedTools,
+      toolBudget,
     } = ctx
     const model = effectiveModel(modelId, config)
+    const localModelRequest = modelId.startsWith('local/')
+    const localUpstreamModel = localModelRequest ? modelId.slice('local/'.length) : modelId
     const allowTransportFallback = this.canAutoTransportFallback(modelId, config)
     const resolvedTransport = transportOverride
       ?? (allowTransportFallback ? this.preferredTransport(modelId, model.transport, config) : model.transport)
@@ -520,6 +599,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
       ? model
       : { ...model, transport: resolvedTransport }
     const rawKeys = orderKeysForModel(baseKeys, modelId, config.modelAccountRules)
+      .filter((entry) => this.keyEligibleForModel(entry, modelId, localModelRequest, localUpstreamModel))
     const matchedRule = matchModelAccount(modelId, config.modelAccountRules)
     const rule = matchedRule !== undefined && rawKeys.some((entry) => (entry.label ?? 'default') === matchedRule)
       ? matchedRule
@@ -531,10 +611,10 @@ export class OllamaCloudAdapter extends LlmAdapter {
     } else if (config.stickySession && rule === undefined) {
       const previous = this.sticky.get(options.sessionId === undefined ? '' : String(options.sessionId))
       if (previous !== undefined) {
-        const preferred = rawKeys.find((entry) => this.keyId(entry.key) === previous.fingerprint)
+        const preferred = rawKeys.find((entry) => this.entryId(entry) === previous.fingerprint)
         if (preferred !== undefined) {
           const stickyHealthy = config.routingStrategy !== 'adaptive'
-            || this.health.score(this.keyId(preferred.key), this.now()) >= STICKY_DEGRADE_THRESHOLD
+            || this.health.score(this.entryId(preferred), this.now()) >= STICKY_DEGRADE_THRESHOLD
           if (stickyHealthy) {
             keys = [preferred, ...rawKeys.filter((entry) => entry !== preferred)]
             reason = 'sticky'
@@ -552,19 +632,23 @@ export class OllamaCloudAdapter extends LlmAdapter {
       const ranked = keys.map((entry, index) => ({
         entry,
         index,
-        score: this.health.score(this.keyId(entry.key), now),
+        score: this.health.score(this.entryId(entry), now),
       }))
       ranked.sort((left, right) => right.score - left.score || left.index - right.index)
       keys = ranked.map((item) => item.entry)
       reason = 'adaptive'
     }
+    keys = [
+      ...keys.filter((entry) => !(entry.kind === 'local' && entry.fallbackOnly === true)),
+      ...keys.filter((entry) => entry.kind === 'local' && entry.fallbackOnly === true),
+    ]
 
-    const availableKeys = keys.filter((entry) => !this.coolingDown(entry.key))
-    const preferredKeys = availableKeys.filter((entry) => !this.modelCoolingDown(entry.key, modelId))
+    const availableKeys = keys.filter((entry) => !this.coolingDown(this.entryIdentity(entry)))
+    const preferredKeys = availableKeys.filter((entry) => !this.modelCoolingDown(this.entryIdentity(entry), modelId))
     keys = preferredKeys.length > 0 ? preferredKeys : availableKeys
 
-    const url = endpointFor(modelForAttempt.transport, config)
-    const modelOptions: GenerateOptions = modelId === options.model ? options : { ...options, model: modelId }
+    const bodyModel = localModelRequest ? localUpstreamModel : modelId
+    const modelOptions: GenerateOptions = bodyModel === options.model ? options : { ...options, model: bodyModel }
     const requestedNumCtx = modelForAttempt.transport === 'native'
       ? effectiveNumCtx(config, options.sessionId)
       : undefined
@@ -573,19 +657,25 @@ export class OllamaCloudAdapter extends LlmAdapter {
       : buildNativeBody(modelOptions, modelForAttempt, config, images, requestedNumCtx)
 
     let lastError: LlmError | undefined
+    if (localModelRequest && rawKeys.length === 0) {
+      lastError = new LlmError(
+        `local model ${modelId} has no configured local backend that advertises it`,
+        'MODEL_UNSUPPORTED',
+      )
+    }
     let lastAccount = 'default'
     let loggedAny = false
     const tried = new Set<string>()
     for (;;) {
       const remaining = keys.filter((entry) =>
-        !tried.has(this.keyId(entry.key)) && !this.coolingDown(entry.key))
+        !tried.has(this.entryId(entry)) && !this.coolingDown(this.entryIdentity(entry)))
       if (remaining.length === 0) break
-      const lease = await this.limiter.acquire(remaining.map((entry) => this.keyId(entry.key)), {
+      const lease = await this.limiter.acquire(remaining.map((entry) => this.entryId(entry)), {
         maxPerAccount: config.maxConcurrentPerAccount,
         queueTimeoutMs: config.queueTimeoutMs,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       })
-      const entry = remaining.find((candidate) => this.keyId(candidate.key) === lease.account)
+      const entry = remaining.find((candidate) => this.entryId(candidate) === lease.account)
       if (entry === undefined) {
         lease.release()
         continue
@@ -600,7 +690,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
       let logged = false
       let repairedToolCalls = 0
       let calibratedForAttempt: number | undefined
-      const accountId = this.keyId(entry.key)
+      const accountId = this.entryId(entry)
       const logAttempt = (ok: boolean, errorCode?: string): void => {
         if (logged) return
         logged = true
@@ -629,7 +719,19 @@ export class OllamaCloudAdapter extends LlmAdapter {
                 ...(transportFallback ? { transportFallback: true } : {}),
               }
             : {}),
-          ...(droppedTools > 0 ? { toolsDroppedCount: droppedTools } : {}),
+          ...(options.tools === undefined
+            ? {}
+            : {
+                toolsTotal: toolBudget.toolsTotal,
+                toolsSent: toolBudget.toolsSent,
+                ...(toolBudget.toolsDroppedCount > 0
+                  ? {
+                      toolsDroppedCount: toolBudget.toolsDroppedCount,
+                      toolsDroppedSample: toolBudget.toolsDroppedSample,
+                    }
+                  : {}),
+              }),
+          ...(entry.kind === 'local' ? { local: true } : {}),
         })
       }
       const onRepair = (kind: string): void => {
@@ -637,6 +739,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
         this.deps.debug?.(`Ollama Cloud repaired malformed tool-call arguments (${kind}) for ${modelId}`)
       }
       const budget = createAttemptBudget(config.maxAttemptTimeoutMs, options.signal)
+      const url = this.endpointForEntry(entry, modelForAttempt.transport, config)
       try {
         let response: Response | undefined
         let responseError: LlmError | undefined
@@ -682,10 +785,10 @@ export class OllamaCloudAdapter extends LlmAdapter {
             responseFailure = true
             break
           }
-          const canRotate = keys.some((candidate) => !tried.has(this.keyId(candidate.key)))
+          const canRotate = keys.some((candidate) => !tried.has(this.entryId(candidate)))
           if (this.modelScoped(error)) {
             this.markModelCooldown(
-              entry.key,
+              this.entryIdentity(entry),
               modelId,
               error.code === 'MODEL_UNSUPPORTED' ? 'model-unsupported' : 'model-quota',
             )
@@ -700,7 +803,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
             || error.code === 'QUOTA'
           if (retryable) {
             if (canRotate || credentialOrQuota) {
-              this.markCooldown(entry.key, error)
+              this.markCooldown(this.entryIdentity(entry), error)
             }
             responseFailure = true
             if (canRotate) continue
@@ -718,6 +821,20 @@ export class OllamaCloudAdapter extends LlmAdapter {
         for await (const chunk of chunks) {
           if (firstChunkAt === undefined) firstChunkAt = this.now()
           started = true
+          if (chunk.type === 'usage') {
+            const sessionId = options.sessionId === undefined ? 'default' : String(options.sessionId)
+            const recorded = this.budget.recordUsage(config.budgetGuardrails, {
+              at: this.now(),
+              sessionId,
+              model: localModelRequest ? localUpstreamModel : modelId,
+              inputTokens: chunk.usage.inputTokens ?? 0,
+              outputTokens: chunk.usage.outputTokens ?? 0,
+              cacheReadTokens: chunk.usage.cacheReadTokens ?? 0,
+              local: entry.kind === 'local',
+              priceOverrides: config.priceOverrides,
+            })
+            for (const warning of recorded.warnings) this.emitBudgetWarning(warning)
+          }
           yield chunk
         }
         this.rememberWorkingTransport(modelId, modelForAttempt.transport, model.transport, config)
@@ -752,14 +869,14 @@ export class OllamaCloudAdapter extends LlmAdapter {
         logAttempt(false, failureCode(classified))
         if (started || options.signal?.aborted === true) throw budget.timedOut ? classified : error
         lastError = classified
-        const canRotate = keys.some((candidate) => !tried.has(this.keyId(candidate.key)))
+        const canRotate = keys.some((candidate) => !tried.has(this.entryId(candidate)))
           && (this.isTransient(classified) || this.modelScoped(classified))
         const credentialOrQuota = classified.code === 'INVALID_CREDENTIAL'
           || classified.code === 'RATE_LIMIT'
           || classified.code === 'QUOTA'
         if (this.modelScoped(classified)) {
           this.markModelCooldown(
-            entry.key,
+            this.entryIdentity(entry),
             modelId,
             classified.code === 'MODEL_UNSUPPORTED' ? 'model-unsupported' : 'model-quota',
           )
@@ -767,7 +884,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
           continue
         }
         if (!responseFailure && (canRotate || credentialOrQuota)) {
-          this.markCooldown(entry.key, classified)
+          this.markCooldown(this.entryIdentity(entry), classified)
         }
         if (!canRotate) break
       } finally {
@@ -777,7 +894,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
     }
 
     const cooldownEntries = rawKeys
-      .map((entry) => this.cooldowns.get(this.keyId(entry.key)))
+      .map((entry) => this.cooldowns.get(this.entryId(entry)))
       .filter((entry): entry is { until: number; reason: string } => entry !== undefined && entry.until > Date.now())
 
     let finalError = lastError
@@ -899,7 +1016,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
       if (oldest !== undefined) this.sticky.delete(oldest)
     }
     this.sticky.set(sessionId, {
-      fingerprint: this.keyId(entry.key),
+      fingerprint: this.entryId(entry),
       label: entry.label ?? 'default',
       provider: options.provider,
       model: options.model,
@@ -1063,6 +1180,51 @@ export class OllamaCloudAdapter extends LlmAdapter {
 
   private keyId(key: string): string {
     return createHash('sha256').update(key).digest('hex').slice(0, 16)
+  }
+
+  private entryIdentity(entry: ResolvedKey): string {
+    return entry.identity ?? entry.key
+  }
+
+  private entryId(entry: ResolvedKey): string {
+    return this.keyId(this.entryIdentity(entry))
+  }
+
+  private emitBudgetWarning(message: string): void {
+    this.deps.warn?.(message)
+    this.deps.notify?.(message, 'warn')
+  }
+
+  private endpointForEntry(entry: ResolvedKey, transport: TransportId, config: ResolvedConfig): string {
+    if (entry.kind === 'local' && typeof entry.apiBase === 'string' && entry.apiBase !== '') {
+      const base = entry.apiBase.replace(/\/+$/, '')
+      if (transport === 'openai-chat') {
+        return base.endsWith('/v1')
+          ? `${base}/chat/completions`
+          : `${base}/v1/chat/completions`
+      }
+      return `${base}/api/chat`
+    }
+    return endpointFor(transport, config)
+  }
+
+  private keyEligibleForModel(
+    entry: ResolvedKey,
+    modelId: string,
+    localModelRequest: boolean,
+    localUpstreamModel: string,
+  ): boolean {
+    const isLocal = entry.kind === 'local'
+    if (localModelRequest) {
+      if (!isLocal) return false
+      const known = entry.apiBase === undefined ? undefined : localModelsFor(entry.apiBase)
+      return known === undefined || known.includes(localUpstreamModel)
+    }
+    if (isLocal) {
+      const known = entry.apiBase === undefined ? undefined : localModelsFor(entry.apiBase)
+      if (known !== undefined && !known.includes(modelId)) return false
+    }
+    return true
   }
 
   private coolingDown(key: string): boolean {
@@ -1237,6 +1399,14 @@ export class OllamaCloudAdapter extends LlmAdapter {
       }
     }
     try {
+      const budgetCheck = this.budget.checkBeforeRequest(config.budgetGuardrails, {
+        at: startedAt,
+        sessionId: 'ping',
+      })
+      for (const warning of budgetCheck.warnings) this.emitBudgetWarning(warning)
+      if (!budgetCheck.allowed && budgetCheck.violation !== undefined) {
+        return finish(false, budgetBlockMessage(budgetCheck.violation), 'BUDGET_LIMIT')
+      }
       let resolved: readonly ResolvedKey[]
       try {
         resolved = this.deps.resolveKeys !== undefined
@@ -1249,7 +1419,14 @@ export class OllamaCloudAdapter extends LlmAdapter {
           'CREDENTIAL_ERROR',
         )
       }
-      const ordered = orderKeysForModel(resolved, opts.modelId, config.modelAccountRules)
+      const localRequest = opts.modelId.startsWith('local/')
+      const localRaw = localRequest ? opts.modelId.slice('local/'.length) : opts.modelId
+      const eligibleKeys = orderKeysForModel(resolved, opts.modelId, config.modelAccountRules)
+        .filter((candidate) => this.keyEligibleForModel(candidate, opts.modelId, localRequest, localRaw))
+      const ordered = [
+        ...eligibleKeys.filter((candidate) => !(candidate.kind === 'local' && candidate.fallbackOnly === true)),
+        ...eligibleKeys.filter((candidate) => candidate.kind === 'local' && candidate.fallbackOnly === true),
+      ]
       const wanted = opts.accountId?.trim()
       let entry: ResolvedKey | undefined
       if (wanted !== undefined && wanted !== '') {
@@ -1262,15 +1439,23 @@ export class OllamaCloudAdapter extends LlmAdapter {
           entry = ordered.find((candidate) => (candidate.label ?? 'default') === pinned)
         }
         if (entry === undefined) {
-          const available = ordered.filter((candidate) => !this.coolingDown(candidate.key))
+          const available = ordered.filter((candidate) => !this.coolingDown(this.entryIdentity(candidate)))
           entry = (available.length > 0 ? available : ordered)[0]
         }
-        if (entry === undefined) return finish(false, 'no credential configured', 'NO_CREDENTIAL')
+        if (entry === undefined) {
+          return finish(
+            false,
+            localRequest
+              ? `local model ${opts.modelId} has no configured local backend that advertises it`
+              : 'no credential configured',
+            localRequest ? 'MODEL_UNSUPPORTED' : 'NO_CREDENTIAL',
+          )
+        }
         accountLabel = entry.label ?? 'default'
       }
       const modelOptions: GenerateOptions = {
         provider: PROVIDER,
-        model: opts.modelId,
+        model: localRequest ? localRaw : opts.modelId,
         messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK' }] }],
         reasoningEffort: ReasoningEffortId('off'),
         maxTokens: 16,
@@ -1280,7 +1465,7 @@ export class OllamaCloudAdapter extends LlmAdapter {
       const body = transport === 'openai-chat'
         ? buildChatBody(modelOptions, model, config, undefined)
         : buildNativeBody(modelOptions, model, config, undefined, requestedNumCtx)
-      const response = await this.send(endpointFor(transport, config), entry.key, model, body, config, budget.signal)
+      const response = await this.send(this.endpointForEntry(entry, transport, config), entry.key, model, body, config, budget.signal)
       httpStatus = response.status
       if (!response.ok) {
         let text = ''
@@ -1295,8 +1480,21 @@ export class OllamaCloudAdapter extends LlmAdapter {
       const chunks = transport === 'openai-chat'
         ? parseChatStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs)
         : parseNativeStream(response, config.idleChunkTimeoutMs, budget.signal, config.firstChunkTimeoutMs)
-      for await (const _chunk of chunks) {
+      for await (const chunk of chunks) {
         if (ttftMs === null) ttftMs = Math.max(0, this.now() - startedAt)
+        if (chunk.type === 'usage') {
+          const recorded = this.budget.recordUsage(config.budgetGuardrails, {
+            at: this.now(),
+            sessionId: 'ping',
+            model: localRequest ? localRaw : opts.modelId,
+            inputTokens: chunk.usage.inputTokens ?? 0,
+            outputTokens: chunk.usage.outputTokens ?? 0,
+            cacheReadTokens: chunk.usage.cacheReadTokens ?? 0,
+            local: entry.kind === 'local',
+            priceOverrides: config.priceOverrides,
+          })
+          for (const warning of recorded.warnings) this.emitBudgetWarning(warning)
+        }
       }
       return finish(true)
     } catch (error) {
@@ -1323,15 +1521,17 @@ export class OllamaCloudAdapter extends LlmAdapter {
       ? await this.deps.resolveKeys(PROVIDER)
       : [await this.deps.resolveKey(PROVIDER)]
     const inputs = resolved
+      .filter((entry) => entry.kind !== 'local')
       .map((entry) => {
         const label = entry.label ?? 'default'
-        const health = this.accountHealth(entry.key)
+        const identity = this.entryIdentity(entry)
+        const health = this.accountHealth(identity)
         return {
           accountId: label,
           key: entry.key,
           cooldownUntil: health?.coolingUntil ?? 0,
           cooldownReason: health?.reason ?? '',
-          modelScopedCooldownsCount: this.modelCooldownCount(entry.key),
+          modelScopedCooldownsCount: this.modelCooldownCount(identity),
         }
       })
       .filter((entry) => accountId === undefined || entry.accountId === accountId)

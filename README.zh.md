@@ -94,6 +94,11 @@ graph LR
 - **模型探测**：`POST /dsh-ollama/models/ping`、`/ollama ping <model>` 与模型列表中的 **Test** 按钮发送最小请求（`max_tokens: 16`、关闭推理、15 秒超时），按模型单飞并限流 3 秒，返回 `accountLabel`、`transport`、`ttftMs`、`totalMs`、`httpStatus` 与脱敏错误；请求日志标记 `isProbe: true` 且不计入热力图（#208）。
 - **净化诊断包**：`GET /dsh-ollama/diagnostics`、`/ollama diag` 与 **复制诊断** 生成白名单 ≤32 KiB 报告，包含版本、运行时/断路器/冷却/缓存状态与最近 10 条请求元数据，并对令牌、请求头、本地路径和私有 IP 做双重脱敏（#209）。
 - **配置导入导出**：`GET /dsh-ollama/config/export` 与 `POST /dsh-ollama/config/import`（支持 `dryRun` 预演）导出/导入白名单 JSON，不包含任何 API 密钥、令牌或本地路径；导入按现有账号标签映射 `accountRules`，通过 SSRF 校验 URL，丢弃密钥与未知字段，拒绝 `__proto__`/`constructor`/`prototype`，限制 128 KiB（#202）。
+- **Web 搜索/抓取缓存**：每个提供者有界内存 TTL 缓存（100 条；默认搜索 600 秒 / 抓取 900 秒，`webCacheTtlSec: 0` 关闭），支持 single-flight、`fresh: true` 绕过，以及 `/status` 与 `/analytics` 中的 `webSearchCalls`/`webFetchCalls`/`webCacheHits` 计数；错误和无效 URL 不缓存（#199）。
+- **智能工具预算**：`toolPriorityPatterns` 与 `toolExcludePatterns` 在 128 个上限前筛选工具并保护核心 harness 工具；request-log/state/status 提供 `toolsTotal`、`toolsSent`、`toolsDroppedCount`、`toolsDroppedSample`，设置页显示紧凑的丢弃工具徽章（#195）。
+- **模型固定与过滤**：`pinnedModels` 排在最前，`hiddenModels` 从选择器隐藏但仍可按 id/回退链解析；设置页新增 Pin/Unpin、Hide/Show、搜索和 All/Pinned/Coding/Vision/Thinking/Tools/128k+/Hidden 过滤（#198）。
+- **预算护栏**：`budgetGuardrails` 按可配置的 token/估算支出阈值每天/每会话仅警告一次，并可在请求发出前以包含当前/上限/估算的结构化错误阻止请求；可在配额卡片中编辑（#192）。
+- **云端 + 本地混合池**：账号可为 `kind: local`，拥有独立 `apiBase` 与可选密钥、`fallbackOnly` 路由、短超时 `/api/tags` 发现（模型 `local/` 前缀）、云端 503 回退到本地，以及本地零成本/`local` 标记；link-local、metadata、内嵌凭据和非 HTTP 协议仍然禁止（#193）。
 - **成本透明估算**：依据官方发布的价目表（包含闲时优惠折扣）进行费用估算，支持按模型覆盖价格。
 - **Web UI 与交互卡片**：
   - **设置 → Ollama Cloud**：密钥配置、余额显示、账号池管理、模型白名单与协议切换。
@@ -113,9 +118,9 @@ graph LR
 从 registry 安装已发布版本：
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.50
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.51
 # DSH 桌面端：
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.51
 ```
 
 安装完成后重启 dsh 或 DSH 桌面端，在模型列表中选择 **Ollama Cloud** 即可。
@@ -127,6 +132,7 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 当 DSH 提供 `web` 服务时，插件会把 Ollama Cloud 注册为搜索和抓取提供商（`id: ollama-cloud`）。
 使用与聊天相同的凭据引用调用 `POST <apiBase>/api/web_search` 和 `POST <apiBase>/api/web_fetch`。
 禁止重定向，传输失败重试一次，搜索结果上限 10 条，页面文本上限 256 KiB。
+重复查询使用有界内存 TTL 缓存（每个提供者 100 条；默认搜索 600 秒 / 抓取 900 秒，`webCacheTtlSec: 0` 关闭），支持 single-flight 与 `fresh: true` 绕过；`webSearchCalls`/`webFetchCalls`/`webCacheHits` 计数暴露在 `/status` 和 `/analytics`，错误与无效 URL 不会被缓存（#199）。
 
 ```yaml
 - id: web
@@ -149,9 +155,24 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
     streamIdleTimeoutMs: 300000
     visibleModels: []
     modelTransports: {}
+    # pinnedModels: [gpt-oss:120b]
+    # hiddenModels: [tiny:1b]
+    # toolPriorityPatterns: [mcp__critical__*]
+    # toolExcludePatterns: [mcp__noisy__*]
+    # webCacheTtlSec: 600            # 0 关闭 Web 缓存
+    # budgetGuardrails:
+    #   warnQuotaPercent: 80
+    #   dailyTokenLimit: null
+    #   dailySpendUsdLimit: null
+    #   sessionTokenLimit: null
+    #   hardLimitAction: warn       # warn | block
     accounts:
       - label: Work
         apiKeyEnv: OLLAMA_API_KEY_2
+      # - label: Local
+      #   kind: local
+      #   apiBase: http://127.0.0.1:11434
+      #   fallbackOnly: true
     activeAccount: ''              # 固定指定活跃账号
     stickySession: true
     routingStrategy: ordered       # ordered | adaptive
@@ -200,6 +221,12 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 | `manualModels` | `[]` |
 | `modelOverrides` | `{}` |
 | `modelOrder` | `[]` |
+| `pinnedModels` | `[]`（固定模型排在最前） |
+| `hiddenModels` | `[]`（从选择器隐藏但仍可按 id 解析） |
+| `toolPriorityPatterns` | `[]` |
+| `toolExcludePatterns` | `[]` |
+| `budgetGuardrails` | 默认仅警告关闭 |
+| `webCacheTtlSec` | 默认 600/900（`0` 关闭） |
 | `filterModelsByPlan` | `true` |
 | `contextWindow` | 模型元数据 |
 | `contextWindowOverrides` | `{}` |
@@ -209,7 +236,7 @@ dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
 | `numCtx`、`keepAlive`、`stop` | 提供商默认值 |
 | `autoRefresh` | `true` |
 | `refreshMinutes` | `1440`（`0` 表示仅启动时） |
-| `accounts` | `[]` |
+| `accounts` | `[]`（可选 `kind: local`、`apiBase`、`fallbackOnly`） |
 | `modelAccountRules` | `[]` |
 | `stickySession` | `true` |
 | `routingStrategy` | `ordered`（`ordered` \| `adaptive`） |
@@ -252,12 +279,6 @@ modelAccountRules:
   - pattern: "*flash*"
     account: "Work"
 ```
-
-## 界面与视觉验收
-
-DSH Desktop（浅色主题）中 Ollama Cloud 设置页的两个滚动位置：模型卡片中的 **Test** 操作、自动传输回退、配置导入/导出和脱敏诊断。
-
-![Ollama Cloud 设置](media/visual-verification.png)
 
 ## 设置页
 
@@ -323,7 +344,7 @@ DSH Desktop（浅色主题）中 Ollama Cloud 设置页的两个滚动位置：�
 
 ## 限制与注意事项
 
-- 仅支持 Ollama Cloud 云端模型；不会注册本地 `http://localhost:11434` 路由。
+- 默认使用 Ollama Cloud；本地 Ollama 服务器仅作为显式 `kind: local` 账号并配置用户自己的 `apiBase` 时使用；插件不会扫描局域网，也不管理本地 Ollama 服务。
 - 云端 API 暂不提供向量嵌入（Embeddings）模型。
 - 文件附件以文本句柄（handle）形式转发。
 - `/api/usage` 限制为每分钟 10 次请求，插件已内置本地缓存以确保顺畅使用。

@@ -47,7 +47,13 @@ export interface PublicConfig {
   stop: readonly string[]
   autoRefresh: boolean
   refreshMinutes: number
-  accounts: ReadonlyArray<{ label: string; apiKeyEnv: string }>
+  accounts: ReadonlyArray<{
+    label: string
+    apiKeyEnv: string
+    kind?: 'cloud' | 'local'
+    apiBase?: string
+    fallbackOnly?: boolean
+  }>
   modelAccountRules: ReadonlyArray<{ pattern: string; account: string }>
   stickySession: boolean
   routingStrategy: 'ordered' | 'adaptive'
@@ -57,6 +63,18 @@ export interface PublicConfig {
   planLabel: string
   priceOverrides: Readonly<Record<string, { input?: number; output?: number; cacheRead?: number }>>
   userAgent: string
+  pinnedModels?: readonly string[]
+  hiddenModels?: readonly string[]
+  toolPriorityPatterns?: readonly string[]
+  toolExcludePatterns?: readonly string[]
+  budgetGuardrails?: {
+    warnQuotaPercent?: number
+    dailyTokenLimit?: number | null
+    dailySpendUsdLimit?: number | null
+    sessionTokenLimit?: number | null
+    hardLimitAction?: 'warn' | 'block'
+  }
+  webCacheTtlSec?: number | null
 }
 
 export interface RoutingTraceRow {
@@ -107,6 +125,38 @@ export interface ModelRow {
   defaultReasoning: string | null
   tools: boolean
   visible: boolean
+  pinned?: boolean
+  hidden?: boolean
+  local?: boolean
+}
+
+export interface ToolBudgetState {
+  toolsTotal: number
+  toolsSent: number
+  toolsDroppedCount: number
+  toolsDroppedSample: string[]
+}
+
+export interface BudgetState {
+  day: string
+  dailyTokens: number
+  dailySpendUsd: number
+  sessionTokens: number
+  sessionId: string
+  limits: {
+    warnQuotaPercent: number
+    dailyTokenLimit?: number
+    dailySpendUsdLimit?: number
+    sessionTokenLimit?: number
+    hardLimitAction: 'warn' | 'block'
+  }
+  warnings: string[]
+}
+
+export interface WebCacheStats {
+  webSearchCalls: number
+  webFetchCalls: number
+  webCacheHits: number
 }
 
 export interface UsageWindow {
@@ -166,6 +216,9 @@ export interface AccountRow {
   mark: string
   healthScore?: number | null
   usage: UsageState | null
+  kind?: 'cloud' | 'local'
+  apiBase?: string
+  fallbackOnly?: boolean
 }
 
 export interface AccountProbeRow {
@@ -192,6 +245,8 @@ export interface HostState {
   models: ModelRow[]
   usage: UsageState | null
   routing: RoutingTraceRow[]
+  tools?: ToolBudgetState | null
+  budget?: BudgetState | null
   revision?: number
   configWritable?: boolean
 }
@@ -421,6 +476,10 @@ export interface AnalyticsReport {
   truncated?: boolean
   totalFiles?: number
   heatmap?: RequestHeatmap
+  web?: WebCacheStats
+  webSearchCalls?: number
+  webFetchCalls?: number
+  webCacheHits?: number
 }
 
 export function fetchAnalytics(days = 30): Promise<AnalyticsReport> {

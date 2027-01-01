@@ -70,7 +70,14 @@ export interface Draft {
   showSidebarQuota: boolean
   planLabel: string
   activeAccount: string
-  accounts: Array<{ uid: string; label: string; apiKeyEnv: string }>
+  accounts: Array<{
+    uid: string
+    label: string
+    apiKeyEnv: string
+    kind: 'cloud' | 'local'
+    apiBase: string
+    fallbackOnly: boolean
+  }>
   modelAccountRules: Array<{ pattern: string; account: string }>
   stickySession: boolean
   routingStrategy: 'ordered' | 'adaptive'
@@ -85,6 +92,16 @@ export interface Draft {
   modelOrder: string[]
   showAll: boolean
   modelTransports: Record<string, TransportId | ''>
+  pinnedModels: string[]
+  hiddenModels: string[]
+  toolPriorityPatterns: string
+  toolExcludePatterns: string
+  budgetWarnQuotaPercent: string
+  budgetDailyTokenLimit: string
+  budgetDailySpendUsdLimit: string
+  budgetSessionTokenLimit: string
+  budgetHardLimitAction: 'warn' | 'block'
+  webCacheTtlSec: string
 }
 
 export interface DraftPatch {
@@ -99,8 +116,19 @@ function nextAccountUid(): string {
   return `account-${Date.now().toString(36)}-${accountRowSeq}`
 }
 
-export function newAccountDraft(label: string, apiKeyEnv: string): { uid: string; label: string; apiKeyEnv: string } {
-  return { uid: nextAccountUid(), label, apiKeyEnv }
+export function newAccountDraft(
+  label: string,
+  apiKeyEnv: string,
+  options: { kind?: 'cloud' | 'local'; apiBase?: string; fallbackOnly?: boolean } = {},
+): Draft['accounts'][number] {
+  return {
+    uid: nextAccountUid(),
+    label,
+    apiKeyEnv,
+    kind: options.kind === 'local' ? 'local' : 'cloud',
+    apiBase: options.apiBase ?? '',
+    fallbackOnly: options.fallbackOnly === true,
+  }
 }
 
 function textOf(value: number | null | undefined): string {
@@ -150,7 +178,14 @@ export function draftOf(state: HostState): Draft {
     showSidebarQuota: state.config.showSidebarQuota,
     planLabel: state.config.planLabel,
     activeAccount: state.config.activeAccount,
-    accounts: state.config.accounts.map((account) => ({ uid: nextAccountUid(), ...account })),
+    accounts: (state.config.accounts ?? []).map((account) => ({
+      uid: nextAccountUid(),
+      label: account.label,
+      apiKeyEnv: account.apiKeyEnv,
+      kind: account.kind === 'local' ? 'local' : 'cloud',
+      apiBase: account.apiBase ?? '',
+      fallbackOnly: account.fallbackOnly === true,
+    })),
     modelAccountRules: state.config.modelAccountRules.map((rule) => ({ ...rule })),
     stickySession: state.config.stickySession,
     routingStrategy: state.config.routingStrategy === 'adaptive' ? 'adaptive' : 'ordered',
@@ -198,6 +233,16 @@ export function draftOf(state: HostState): Draft {
     ),
     showAll: state.config.showAllModels,
     modelTransports: { ...state.config.modelTransports },
+    pinnedModels: [...(state.config.pinnedModels ?? [])],
+    hiddenModels: [...(state.config.hiddenModels ?? [])],
+    toolPriorityPatterns: (state.config.toolPriorityPatterns ?? []).join(', '),
+    toolExcludePatterns: (state.config.toolExcludePatterns ?? []).join(', '),
+    budgetWarnQuotaPercent: String(state.config.budgetGuardrails?.warnQuotaPercent ?? 80),
+    budgetDailyTokenLimit: textOf(state.config.budgetGuardrails?.dailyTokenLimit),
+    budgetDailySpendUsdLimit: textOf(state.config.budgetGuardrails?.dailySpendUsdLimit),
+    budgetSessionTokenLimit: textOf(state.config.budgetGuardrails?.sessionTokenLimit),
+    budgetHardLimitAction: state.config.budgetGuardrails?.hardLimitAction === 'block' ? 'block' : 'warn',
+    webCacheTtlSec: textOf(state.config.webCacheTtlSec),
   }
 }
 
@@ -314,8 +359,14 @@ export function draftPatch(draft: Draft): DraftPatch {
     planLabel: draft.planLabel.trim(),
     activeAccount: draft.activeAccount.trim(),
     accounts: draft.accounts
-      .map((account) => ({ label: account.label.trim(), apiKeyEnv: account.apiKeyEnv.trim() }))
-      .filter((account) => account.label !== '' || account.apiKeyEnv !== ''),
+      .map((account) => ({
+        label: account.label.trim(),
+        apiKeyEnv: account.apiKeyEnv.trim(),
+        ...(account.kind === 'local' ? { kind: 'local' as const } : {}),
+        ...(account.apiBase.trim() === '' ? {} : { apiBase: account.apiBase.trim() }),
+        ...(account.fallbackOnly ? { fallbackOnly: true } : {}),
+      }))
+      .filter((account) => account.label !== '' || account.apiKeyEnv !== '' || account.kind === 'local'),
     modelAccountRules: draft.modelAccountRules
       .map((rule) => ({ pattern: rule.pattern.trim(), account: rule.account.trim() }))
       .filter((rule) => rule.pattern !== '' && rule.account !== ''),
@@ -377,6 +428,24 @@ export function draftPatch(draft: Draft): DraftPatch {
     modelTransports: Object.fromEntries(
       Object.entries(draft.modelTransports).filter(([, value]) => value !== ''),
     ),
+    pinnedModels: draft.pinnedModels.filter((id) => id.trim() !== ''),
+    hiddenModels: draft.hiddenModels.filter((id) => id.trim() !== ''),
+    toolPriorityPatterns: stopList(draft.toolPriorityPatterns),
+    toolExcludePatterns: stopList(draft.toolExcludePatterns),
+    budgetGuardrails: {
+      warnQuotaPercent: field('budgetGuardrails.warnQuotaPercent', () => boundedNumber(draft.budgetWarnQuotaPercent, 10, 99, true, 'warnQuotaPercent')) ?? 80,
+      ...(draft.budgetDailyTokenLimit.trim() === ''
+        ? {}
+        : { dailyTokenLimit: field('budgetGuardrails.dailyTokenLimit', () => boundedNumber(draft.budgetDailyTokenLimit, 0, 1_000_000_000, false, 'dailyTokenLimit')) ?? undefined }),
+      ...(draft.budgetDailySpendUsdLimit.trim() === ''
+        ? {}
+        : { dailySpendUsdLimit: field('budgetGuardrails.dailySpendUsdLimit', () => boundedNumber(draft.budgetDailySpendUsdLimit, 0, 1_000_000, false, 'dailySpendUsdLimit')) ?? undefined }),
+      ...(draft.budgetSessionTokenLimit.trim() === ''
+        ? {}
+        : { sessionTokenLimit: field('budgetGuardrails.sessionTokenLimit', () => boundedNumber(draft.budgetSessionTokenLimit, 0, 1_000_000_000, false, 'sessionTokenLimit')) ?? undefined }),
+      hardLimitAction: draft.budgetHardLimitAction,
+    },
+    webCacheTtlSec: field('webCacheTtlSec', () => boundedNumber(draft.webCacheTtlSec, 0, 86_400, true, 'webCacheTtlSec')),
   }
 
   return { patch, errors }

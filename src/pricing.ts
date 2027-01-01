@@ -81,6 +81,9 @@ export function isOffPeak(at = Date.now()): boolean {
 }
 
 export function estimateCost(input: CostInput): CostEstimate {
+  if (input.model.startsWith('local/')) {
+    return { usd: 0, priced: true, free: true, offPeak: false }
+  }
   const price = priceFor(input.model, input.priceOverrides)
   const meta = metaForPrice(input.model)
   const override = input.priceOverrides?.[input.model]

@@ -4,12 +4,16 @@ import test from 'node:test'
 import { WebError } from '@deepseek-ai/dsh-web'
 
 import {
+  clearWebCache,
   decodeFetchResponse,
   decodeSearchResponse,
   MAX_FETCH_CHARS,
   MAX_SEARCH_RESULTS,
   OllamaWebFetchProvider,
   OllamaWebSearchProvider,
+  WEB_CACHE_MAX_ENTRIES,
+  webCacheSizes,
+  webCacheStats,
 } from '../src/web.ts'
 import { startMockOllama } from './mock-ollama.ts'
 
@@ -172,4 +176,99 @@ test('search request always sends max_results bounded to MAX_SEARCH_RESULTS', as
   })
   await provider.search({ query: 'q' })
   assert.deepEqual(body, { query: 'q', max_results: MAX_SEARCH_RESULTS })
+})
+
+test('web cache serves repeated searches within TTL and fresh bypasses it (#199 AC-1, R-3)', async () => {
+  clearWebCache()
+  let calls = 0
+  const provider = new OllamaWebSearchProvider({
+    baseURL: () => 'https://ollama.com',
+    resolveApiKey: async () => 'k',
+    fetch: async () => {
+      calls += 1
+      return new Response(JSON.stringify({
+        results: [{ url: `https://example.com/${calls}`, title: 'A', content: 'body' }],
+      }), { status: 200 })
+    },
+  })
+  const first = await provider.search({ query: 'Ollama  API', maxResults: 5 })
+  const second = await provider.search({ query: 'ollama api', maxResults: 5 })
+  assert.equal(calls, 1)
+  assert.deepEqual(second, first)
+  assert.deepEqual(webCacheStats(), { webSearchCalls: 2, webFetchCalls: 0, webCacheHits: 1 })
+
+  const fresh = await provider.search({ query: 'ollama api', maxResults: 5, fresh: true } as never)
+  assert.equal(calls, 2)
+  assert.notDeepEqual(fresh, first)
+  assert.equal(webCacheStats().webCacheHits, 1)
+  clearWebCache()
+})
+
+test('single-flight shares one upstream fetch between concurrent callers (#199 AC-2)', async () => {
+  clearWebCache()
+  let calls = 0
+  const provider = new OllamaWebFetchProvider({
+    baseURL: () => 'https://ollama.com',
+    resolveApiKey: async () => 'k',
+    fetch: async () => {
+      calls += 1
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      return new Response(JSON.stringify({ content: 'shared body' }), { status: 200 })
+    },
+  })
+  const [left, right] = await Promise.all([
+    provider.fetch({ url: 'https://example.com/page' }),
+    provider.fetch({ url: 'https://example.com/page#section' }),
+  ])
+  assert.equal(calls, 1)
+  assert.equal(left.body.content, 'shared body')
+  assert.equal(right.body.content, 'shared body')
+  assert.equal(left.url, 'https://example.com/page')
+  assert.equal(right.url, 'https://example.com/page#section')
+  assert.equal(webCacheStats().webFetchCalls, 2)
+  clearWebCache()
+})
+
+test('errors and invalid URLs are never cached (#199 AC-3)', async () => {
+  clearWebCache()
+  let calls = 0
+  const provider = new OllamaWebFetchProvider({
+    baseURL: () => 'https://ollama.com',
+    resolveApiKey: async () => 'k',
+    fetch: async () => {
+      calls += 1
+      if (calls === 1) return new Response('{}', { status: 503 })
+      return new Response(JSON.stringify({ content: 'ok' }), { status: 200 })
+    },
+  })
+  await assert.rejects(provider.fetch({ url: 'https://example.com/retry' }), /503/)
+  const ok = await provider.fetch({ url: 'https://example.com/retry' })
+  assert.equal(calls, 2)
+  assert.equal(ok.body.content, 'ok')
+  await assert.rejects(provider.fetch({ url: 'file:///etc/passwd' }), /protocol/)
+  await assert.rejects(provider.fetch({ url: 'file:///etc/passwd' }), /protocol/)
+  assert.equal(calls, 2)
+  clearWebCache()
+})
+
+test('web cache stays bounded and evicts the oldest entries (#199 AC-4)', async () => {
+  clearWebCache()
+  let calls = 0
+  const provider = new OllamaWebSearchProvider({
+    baseURL: () => 'https://ollama.com',
+    resolveApiKey: async () => 'k',
+    fetch: async () => {
+      calls += 1
+      return new Response(JSON.stringify({ results: [] }), { status: 200 })
+    },
+  })
+  for (let index = 0; index < 250; index += 1) {
+    await provider.search({ query: `query-${index}`, maxResults: 5 })
+  }
+  assert.equal(calls, 250)
+  assert.ok(webCacheSizes().search <= WEB_CACHE_MAX_ENTRIES)
+  assert.equal(webCacheSizes().search, WEB_CACHE_MAX_ENTRIES)
+  await provider.search({ query: 'query-0', maxResults: 5 })
+  assert.equal(calls, 251, 'the oldest entry was evicted')
+  clearWebCache()
 })

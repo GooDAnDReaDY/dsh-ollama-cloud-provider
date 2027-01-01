@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 
-import { limitTools, toolCapWarning } from '../src/tools.ts'
+import { limitTools, limitToolsDetailed, toolCapWarning } from '../src/tools.ts'
 
 function tool(name: string): ToolSchema {
   return {
@@ -118,4 +118,53 @@ test('the cap warning truncates a long dropped list', () => {
 test('the cap warning is absent when nothing was dropped', () => {
   const tools = [tool('read'), tool('pwsh')]
   assert.equal(toolCapWarning(tools, limitTools(tools) ?? []), undefined)
+})
+
+test('tool priority patterns keep critical MCP tools inside the 128 cap (#195 AC-1)', () => {
+  const tools = [
+    tool('read'), tool('bash'), tool('pwsh'), tool('todo_write'),
+    ...Array.from({ length: 20 }, (_, index) => tool(`mcp__critical__tool${index}`)),
+    ...Array.from({ length: 120 }, (_, index) => tool(`mcp__other__tool${index}`)),
+    ...Array.from({ length: 6 }, (_, index) => tool(`builtin-${index}`)),
+  ]
+  const result = limitToolsDetailed(tools, { priorityPatterns: ['mcp__critical__*'] })
+  const names = result.tools?.map((entry) => entry.name) ?? []
+  assert.equal(names.length, 128)
+  assert.equal(result.total, 150)
+  assert.equal(result.sent, 128)
+  assert.equal(result.droppedCount, 22)
+  for (const name of ['read', 'bash', 'pwsh', 'todo_write', 'mcp__critical__tool0', 'mcp__critical__tool19', 'builtin-0']) {
+    assert.ok(names.includes(name), `${name} must survive`)
+  }
+  assert.equal(names.includes('mcp__other__tool119'), false)
+})
+
+test('tool exclude patterns drop noisy tools before the cap (#195 AC-2)', () => {
+  const tools = [
+    ...Array.from({ length: 30 }, (_, index) => tool(`mcp__noisy__tool${index}`)),
+    ...Array.from({ length: 100 }, (_, index) => tool(`mcp__useful__tool${index}`)),
+    ...Array.from({ length: 10 }, (_, index) => tool(`builtin-${index}`)),
+  ]
+  const result = limitToolsDetailed(tools, { excludePatterns: ['mcp__noisy__*'] })
+  const names = result.tools?.map((entry) => entry.name) ?? []
+  assert.equal(result.total, 140)
+  assert.equal(result.excludedCount, 30)
+  assert.equal(result.sent, 110)
+  assert.equal(names.length, 110)
+  assert.equal(result.droppedCount, 30)
+  assert.ok(names.includes('mcp__useful__tool0'))
+  assert.ok(names.includes('mcp__useful__tool99'))
+  assert.equal(names.some((name) => name.startsWith('mcp__noisy__')), false)
+})
+
+test('broad tool exclusions protect core harness tools (#195 AC-3)', () => {
+  const tools = [
+    tool('read'), tool('bash'), tool('pwsh'), tool('web_search'),
+    tool('mcp__noisy__one'), tool('custom_builtin'),
+  ]
+  const result = limitToolsDetailed(tools, { excludePatterns: ['*'] })
+  const names = result.tools?.map((entry) => entry.name) ?? []
+  assert.deepEqual(names.sort(), ['bash', 'pwsh', 'read', 'web_search'])
+  const explicit = limitToolsDetailed(tools, { excludePatterns: ['bash'] })
+  assert.equal(explicit.tools?.some((entry) => entry.name === 'bash'), false)
 })

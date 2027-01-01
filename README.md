@@ -42,6 +42,11 @@ search and a fetch provider (`id: ollama-cloud`). It calls
 `POST <apiBase>/api/web_search` and `POST <apiBase>/api/web_fetch` with the same
 credential reference as chat. Requests fail closed on redirects, retry one
 transport/timeout failure, cap search results at 10 and fetched text at 256 KiB.
+Repeated searches and fetches use a bounded in-memory TTL cache (100 entries per
+provider; 600 s search / 900 s fetch by default, `webCacheTtlSec: 0` disables)
+with single-flight deduplication, a `fresh: true` bypass, and
+`webSearchCalls` / `webFetchCalls` / `webCacheHits` counters in `/status` and
+`/analytics`; failed requests and invalid URLs are never cached (#199).
 
 Select it in the profile:
 
@@ -112,6 +117,11 @@ graph LR
 - **Model ping**: `POST /dsh-ollama/models/ping`, `/ollama ping <model>` and a **Test** button in the Models card send a minimal request (`max_tokens: 16`, reasoning off, 15 s timeout) with single-flight and a 3-second per-model rate limit, returning `accountLabel`, `transport`, `ttftMs`, `totalMs`, `httpStatus` and a sanitized error summary; ping entries are marked `isProbe: true` and excluded from heatmap analytics (#208).
 - **Sanitized diagnostics**: `GET /dsh-ollama/diagnostics`, `/ollama diag` and **Copy diagnostics** produce an allowlisted ≤32 KiB report with versions, runtime/circuit/cooldown/catalog state and the last 10 request metadata rows, after double-pass masking of tokens, headers, local paths and private IPs (#209).
 - **Config portability**: `GET /dsh-ollama/config/export` and `POST /dsh-ollama/config/import` (with `dryRun` preview) move an allowlisted JSON document without any API keys, tokens or local paths; import maps `accountRules` by existing account labels, validates URLs through the SSRF checker, drops secrets/unknown fields, rejects `__proto__`/`constructor`/`prototype`, and enforces a 128 KiB body limit (#202).
+- **Web search/fetch cache**: bounded per-provider in-memory TTL cache with single-flight, `fresh: true` bypass and `webSearchCalls`/`webFetchCalls`/`webCacheHits` counters; errors and invalid URLs are never cached (#199).
+- **Smart tool budgeting**: `toolPriorityPatterns` and `toolExcludePatterns` select tools before the 128 cap while protecting core harness tools; request-log/state/status expose `toolsTotal`, `toolsSent`, `toolsDroppedCount`, `toolsDroppedSample`, and Settings shows a compact dropped-tools badge (#195).
+- **Model pinning and filtering**: `pinnedModels` sort first, `hiddenModels` disappear from the picker but remain resolvable by direct id/fallback chains; Settings adds Pin/Hide actions, search and All/Pinned/Coding/Vision/Thinking/Tools/128k+/Hidden filters (#198).
+- **Budget guardrails**: `budgetGuardrails` warns once per day/session at configurable token/spend thresholds and can block a request before the network call with a structured estimated-cost error; editable in the Quota card (#192).
+- **Hybrid cloud + local pool**: additional accounts can be `kind: local` with their own `apiBase` and optional key, `fallbackOnly` routing, short-timeout `/api/tags` discovery (`local/` model prefix), cloud-503 fallback, and zero-cost/local accounting; link-local, metadata, embedded-credential and non-HTTP URLs stay blocked (#193).
 - **Price estimates** from the published Ollama pricing table, including off-peak rates, with per-model overrides.
 - **Browser UI**:
   - **Settings → Ollama Cloud**: key, balance, accounts, rules, model allowlist, per-model transport, connection settings.
@@ -132,9 +142,9 @@ graph LR
 Install the published package from the registry:
 
 ```bash
-dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.50
+dsh plugin --profile web add @goodandready/dsh-ollama-cloud-provider@0.1.51
 # DSH Desktop:
-dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.50
+dsh plugin --profile desktop add @goodandready/dsh-ollama-cloud-provider@0.1.51
 ```
 
 Restart dsh (or DSH Desktop), then pick **Ollama Cloud** in the model picker.
@@ -156,11 +166,26 @@ when developing the plugin itself; see [Development](#development).
     streamIdleTimeoutMs: 300000
     visibleModels: []
     modelTransports: {}
+    # pinnedModels: [gpt-oss:120b]
+    # hiddenModels: [tiny:1b]
+    # toolPriorityPatterns: [mcp__critical__*]
+    # toolExcludePatterns: [mcp__noisy__*]
+    # webCacheTtlSec: 600            # 0 disables web cache
+    # budgetGuardrails:
+    #   warnQuotaPercent: 80
+    #   dailyTokenLimit: null
+    #   dailySpendUsdLimit: null
+    #   sessionTokenLimit: null
+    #   hardLimitAction: warn       # warn | block
     # contextWindowOverrides: { "model-id": 131072 }
     # maxOutputTokens: 32768
     accounts:
       - label: Work
         apiKeyEnv: OLLAMA_API_KEY_2
+      # - label: Local
+      #   kind: local
+      #   apiBase: http://127.0.0.1:11434
+      #   fallbackOnly: true
     activeAccount: ''              # label or credential name to pin
     stickySession: true
     routingStrategy: ordered       # ordered | adaptive
@@ -209,6 +234,12 @@ Every field except `apiKey` is volatile and appears in dsh settings.
 | `manualModels` | `[]` | Hand-defined models absent from the catalog. |
 | `modelOverrides` | `{}` | Per-model capabilities, context and reasoning. |
 | `modelOrder` | `[]` | Picker order. |
+| `pinnedModels` | `[]` | Models pinned first in the picker. |
+| `hiddenModels` | `[]` | Models hidden from the picker (still resolvable by id). |
+| `toolPriorityPatterns` | `[]` | Tool globs promoted before other tools at the 128 cap. |
+| `toolExcludePatterns` | `[]` | Tool globs excluded before the cap; core tools stay protected. |
+| `budgetGuardrails` | warnings disabled | `warnQuotaPercent`, daily/session token & estimated-spend limits, `warn`/`block`. |
+| `webCacheTtlSec` | default 600/900 | Web cache TTL seconds; `0` disables. |
 | `filterModelsByPlan` | `true` | Hide models the plan cannot use. |
 | `contextWindow` | model meta | Global context override. |
 | `contextWindowOverrides` | `{}` | Per-model context override. |
@@ -218,7 +249,7 @@ Every field except `apiKey` is volatile and appears in dsh settings.
 | `numCtx`, `keepAlive`, `stop` | provider default | Native generation controls. |
 | `autoRefresh` | `true` | Refresh the catalog in the background. |
 | `refreshMinutes` | `1440` | Refresh interval; `0` = mount only. |
-| `accounts` | `[]` | Extra keys with `label` and `apiKeyEnv`. |
+| `accounts` | `[]` | Extra keys with `label` and `apiKeyEnv`; optional `kind: local`, `apiBase`, `fallbackOnly`. |
 | `modelAccountRules` | `[]` | Glob `pattern → account` routing. |
 | `stickySession` | `true` | Keep one account per conversation. |
 | `routingStrategy` | `ordered` | `ordered` keeps configured/sticky order; `adaptive` prefers the healthier, faster account. |
@@ -339,7 +370,7 @@ node scripts/probe.mjs
 
 ## Visual verification
 
-Two scrolled views of the Ollama Cloud settings page in DSH Desktop (light theme): the Models card with the per-model **Test** action, automatic transport fallback, config portability and sanitized diagnostics.
+Two scrolled views of the Ollama Cloud settings page in DSH Desktop (light theme): budget guardrails and a synthetic local Ollama account, then model filters with pin/hide actions and tool-budget settings.
 
 ![Ollama Cloud settings](media/visual-verification.png)
 
@@ -370,7 +401,7 @@ Two scrolled views of the Ollama Cloud settings page in DSH Desktop (light theme
 
 ## Limitations
 
-- **Cloud only.** Local `http://localhost:11434` is not registered as a route.
+- **Cloud-first by default.** Local Ollama servers are supported only as explicit opt-in `kind: local` accounts with a user-provided `apiBase`; the plugin never scans the LAN and does not install or manage the local Ollama service.
 - Embeddings are not exposed: no cloud model in the live catalog advertises the `embedding` capability.
 - File attachments are forwarded as deterministic handle text, not inline bytes.
 - The usage endpoint is limited to 10 requests per minute; caches and the UI account for that.

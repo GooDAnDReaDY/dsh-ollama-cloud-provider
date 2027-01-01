@@ -82,7 +82,10 @@ details.ocl-card > *:not(.ocl-card-title):last-child { margin-bottom: 14px; }
 .ocl-bar-fill-warn { background: var(--ocl-warning); opacity: 1; }
 .ocl-bar-fill-bad { background: var(--ocl-danger); opacity: 1; }
 .ocl-models { display: flex; flex-direction: column; gap: 6px; max-height: 340px; overflow: auto; padding-right: 4px; }
-.ocl-model { display: grid; grid-template-columns: 16px 22px minmax(0,1fr) auto 120px; gap: 8px; align-items: center; font-size: 12px; padding: 3px 0; }
+.ocl-model { display: grid; grid-template-columns: 16px 22px minmax(0,1fr); gap: 4px 8px; align-items: center; font-size: 12px; padding: 3px 0; }
+.ocl-model-actions { grid-column: 3 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ocl-model-actions .ocl-select { width: auto; min-width: 130px; max-width: 180px; }
+.ocl-model-ping { grid-column: 2 / -1; }
 .ocl-drag-handle { cursor: grab; color: var(--ocl-text-secondary); user-select: none; }
 .ocl-dragging { opacity: 0.5; }
 .ocl-model-group { display: flex; flex-direction: column; gap: 2px; }

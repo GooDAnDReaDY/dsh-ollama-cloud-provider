@@ -12,6 +12,8 @@ import { clearCatalogSnapshot } from '../src/catalog-cache.ts'
 import { effectiveModel } from '../src/catalog.ts'
 import { resolveConfig } from '../src/config.ts'
 import { clearContextOverride, setContextOverride } from '../src/context-override.ts'
+import { discoverLocalModels } from '../src/discovery.ts'
+import { startMockOllama } from './mock-ollama.ts'
 
 function paths(): { cooldownPath: string; stickyPath: string } {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-ollama-adapter-'))
@@ -1676,6 +1678,85 @@ test('pingModel sanitizes upstream 503 failures (#208 AC-2)', async () => {
   assert.equal(outcomes.at(-1)?.error, 'SERVER')
 })
 
+test('local model without an eligible local backend returns MODEL_UNSUPPORTED (#246)', async () => {
+  const mock = await startMockOllama()
+  try {
+    await discoverLocalModels(mock.url, '')
+    let calls = 0
+    const local = {
+      key: '',
+      source: 'local',
+      label: 'local',
+      kind: 'local' as const,
+      apiBase: mock.url,
+      identity: `local|${mock.url}`,
+    }
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({
+        apiKey: 'k',
+        circuitBreakerEnabled: false,
+        accounts: [{ label: 'local', kind: 'local', apiBase: mock.url }],
+      }),
+      resolveKey: async () => local,
+      resolveKeys: async () => [local],
+      fetchImpl: (async () => {
+        calls += 1
+        return ndjson(['{"message":{"role":"assistant","content":"nope"},"done":true,"done_reason":"stop"}'])
+      }) as typeof fetch,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    await assert.rejects(
+      collect(adapter.stream({ ...options, model: 'local/not-installed' })),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.equal((error as { code?: string }).code, 'MODEL_UNSUPPORTED')
+        assert.match(error.message, /local model/i)
+        return true
+      },
+    )
+    assert.equal(calls, 0)
+  } finally {
+    await mock.close()
+  }
+})
+
+test('pingModel routes local models to the local backend without auth (#244)', async () => {
+  const mock = await startMockOllama()
+  try {
+    await discoverLocalModels(mock.url, '')
+    const local = {
+      key: '',
+      source: 'local',
+      label: 'local',
+      kind: 'local' as const,
+      apiBase: mock.url,
+      identity: `local|${mock.url}`,
+    }
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({
+        apiKey: 'cloud',
+        circuitBreakerEnabled: false,
+        accounts: [{ label: 'local', kind: 'local', apiBase: mock.url }],
+      }),
+      resolveKey: async () => local,
+      resolveKeys: async () => [local],
+      fetchImpl: fetch,
+      recordRequest: () => {},
+      ...paths(),
+    })
+    const result = await adapter.pingModel({ modelId: 'local/gpt-oss:120b' })
+    assert.equal(result.ok, true)
+    assert.equal(result.accountLabel, 'local')
+    assert.equal(result.transport, 'native')
+    const chat = mock.requests.find((entry) => entry.path === '/api/chat')
+    assert.equal(chat?.headers.authorization, undefined)
+    assert.equal((chat?.body as { model?: string } | undefined)?.model, 'gpt-oss:120b')
+  } finally {
+    await mock.close()
+  }
+})
+
 test('pingModel respects the pinned activeAccount when no accountId is given (#232)', async () => {
   let authorization = ''
   const adapter = new OllamaCloudAdapter({
@@ -1696,4 +1777,175 @@ test('pingModel respects the pinned activeAccount when no accountId is given (#2
   assert.equal(result.ok, true)
   assert.equal(result.accountLabel, 'B')
   assert.equal(authorization, 'Bearer kb')
+})
+
+test('hard budget guardrail blocks before the next network call (#192 AC-2, #244)', async () => {
+  const warnings: string[] = []
+  const outcomes: Array<Record<string, unknown> | undefined> = []
+  let calls = 0
+  const fetchImpl = (async () => {
+    calls += 1
+    return ndjson([
+      '{"message":{"role":"assistant","content":"ok"},"done":false}',
+      '{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":6,"eval_count":0}',
+    ])
+  }) as typeof fetch
+  const config = resolveConfig({
+    apiKey: 'k',
+    priceOverrides: { m: { input: 1_000_000, output: 0 } },
+    budgetGuardrails: { dailySpendUsdLimit: 5, hardLimitAction: 'block' },
+  })
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    warn: (message) => warnings.push(message),
+    recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+      outcomes.push(outcome as Record<string, unknown> | undefined)
+    },
+    ...paths(),
+  })
+  await collect(adapter.stream({ ...options, model: 'm' }))
+  assert.equal(calls, 1)
+  await assert.rejects(
+    collect(adapter.stream({ ...options, model: 'm' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error)
+      assert.match(error.message, /budget guardrail/i)
+      assert.match(error.message, /\$6\.00/)
+      assert.match(error.message, /\$5\.00/)
+      assert.match(error.message, /estimated/i)
+      return true
+    },
+  )
+  assert.equal(calls, 1, 'blocked request must not touch the network')
+  const ping = await adapter.pingModel({ modelId: 'gpt-5.4-luna' })
+  assert.equal(ping.ok, false)
+  assert.match(ping.errorSummary ?? '', /budget guardrail/i)
+  assert.equal(ping.httpStatus, 0)
+  assert.equal(calls, 1, 'blocked ping must not touch the network')
+  assert.equal(outcomes.at(-1)?.error, 'BUDGET_LIMIT')
+  assert.equal(outcomes.at(-1)?.isProbe, true)
+  assert.equal(warnings.length, 1)
+})
+
+test('hidden models stay resolvable by direct id while absent from the picker (#198 AC-2)', async () => {
+  const config = resolveConfig({
+    apiKey: 'k',
+    showAllModels: true,
+    hiddenModels: ['hidden:1b'],
+    pinnedModels: ['pinned:1b'],
+  })
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const href = String(input)
+    const body = href.includes('/api/tags')
+      ? { models: [] }
+      : {
+          models: [
+            { slug: 'alpha:1b', display_name: 'Alpha', context_window: 4096, visibility: 'list', supported_in_api: true },
+            { slug: 'hidden:1b', display_name: 'Hidden', context_window: 4096, visibility: 'list', supported_in_api: true },
+            { slug: 'pinned:1b', display_name: 'Pinned', context_window: 4096, visibility: 'list', supported_in_api: true },
+          ],
+        }
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+  }) as typeof fetch
+  const adapter = new OllamaCloudAdapter({
+    config: () => config,
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl,
+    recordRequest: () => {},
+    ...paths(),
+  })
+  const listed = await adapter.listModels('ollama-cloud')
+  const ids = listed.map((model) => model.id)
+  assert.equal(ids.includes('hidden:1b'), false)
+  assert.equal(ids[0], 'pinned:1b')
+  const resolved = await adapter.resolveModel('ollama-cloud', 'hidden:1b')
+  assert.equal(resolved.id, 'hidden:1b')
+})
+
+test('tool telemetry is reported in request log and adapter state (#195 AC-4)', async () => {
+  const outcomes: Array<Record<string, unknown> | undefined> = []
+  const tools = Array.from({ length: 140 }, (_, index) => ({
+    name: `tool-${index}`,
+    description: `tool ${index}`,
+    parameters: { type: 'object', properties: {} },
+  })) as never[]
+  const adapter = new OllamaCloudAdapter({
+    config: () => resolveConfig({ apiKey: 'k' }),
+    resolveKey: async () => ({ key: 'k', source: 'test' }),
+    fetchImpl: (async () => ndjson([
+      '{"message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}',
+    ])) as typeof fetch,
+    recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+      outcomes.push(outcome as Record<string, unknown> | undefined)
+    },
+    ...paths(),
+  })
+  await collect(adapter.stream({ ...options, tools }))
+  const outcome = outcomes.at(-1)
+  assert.equal(outcome?.toolsTotal, 140)
+  assert.equal(outcome?.toolsSent, 128)
+  assert.equal(outcome?.toolsDroppedCount, 12)
+  assert.equal((outcome?.toolsDroppedSample as string[] | undefined)?.length, 10)
+  const state = adapter.toolBudget()
+  assert.deepEqual(state, {
+    toolsTotal: 140,
+    toolsSent: 128,
+    toolsDroppedCount: 12,
+    toolsDroppedSample: (outcome?.toolsDroppedSample as string[]) ?? [],
+  })
+})
+
+test('cloud 503 falls back to a fallbackOnly local Ollama backend (#193 AC-2)', async () => {
+  const mock = await startMockOllama()
+  try {
+    await discoverLocalModels(mock.url, '')
+    const urls: string[] = []
+    const outcomes: Array<Record<string, unknown> | undefined> = []
+    const cloud = { key: 'cloud-key', source: 'test', label: 'default' }
+    const local = {
+      key: '',
+      source: 'local',
+      label: 'local',
+      kind: 'local' as const,
+      apiBase: mock.url,
+      fallbackOnly: true,
+      identity: `local|${mock.url}`,
+    }
+    const adapter = new OllamaCloudAdapter({
+      config: () => resolveConfig({
+        apiKey: 'cloud-key',
+        circuitBreakerEnabled: false,
+        stickySession: false,
+        accounts: [{ label: 'local', kind: 'local', apiBase: mock.url, fallbackOnly: true }],
+      }),
+      resolveKey: async () => cloud,
+      resolveKeys: async () => [cloud, local],
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        urls.push(String(url))
+        if (String(url).startsWith(mock.url)) return fetch(url, init)
+        return new Response('{"error":"unavailable"}', { status: 503 })
+      }) as typeof fetch,
+      recordRequest: (_provider, _model, _purpose, _account, _reason, outcome) => {
+        outcomes.push(outcome as Record<string, unknown> | undefined)
+      },
+      ...paths(),
+    })
+    const chunks = await collect(adapter.stream(options))
+    const text = chunks
+      .filter((chunk): chunk is Extract<StreamChunk, { type: 'text-delta' }> => chunk.type === 'text-delta')
+      .map((chunk) => chunk.text)
+      .join('')
+    assert.match(text, /mock reply/)
+    assert.equal(urls[0], 'https://ollama.com/api/chat')
+    assert.equal(urls[1], `${mock.url}/api/chat`)
+    const localRequest = mock.requests.find((entry) => entry.path === '/api/chat')
+    assert.equal(localRequest?.headers.authorization, undefined)
+    assert.equal((localRequest?.body as { model?: string } | undefined)?.model, 'gpt-oss:120b')
+    assert.equal(outcomes.at(-1)?.local, true)
+    assert.equal(outcomes.at(-1)?.ok, true)
+  } finally {
+    await mock.close()
+  }
 })

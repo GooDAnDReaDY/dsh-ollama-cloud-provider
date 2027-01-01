@@ -2,6 +2,7 @@ import { PLUGIN_VERSION, type FallbackChain, type ModelAccountRule, type ModelOv
 import { accountLabel } from './credentials.ts'
 import { checkEndpoint } from './endpoints.ts'
 import {
+  cleanBudgetGuardrails,
   cleanFallbackChains,
   cleanModelAccountRules,
   cleanModelOverrides,
@@ -122,9 +123,6 @@ function exportAccountLabels(config: ResolvedConfig): string[] {
 }
 
 export function exportPortableConfig(config: ResolvedConfig, now = new Date()): PortableConfigDocument {
-  const hiddenModels = Object.entries(config.modelVisibility)
-    .filter(([, visible]) => visible === false)
-    .map(([id]) => id)
   return {
     schemaVersion: PORTABLE_SCHEMA_VERSION,
     exportedAt: now.toISOString(),
@@ -132,13 +130,13 @@ export function exportPortableConfig(config: ResolvedConfig, now = new Date()): 
     modelOverrides: cleanModelOverrides(config.modelOverrides),
     accountRules: cleanModelAccountRules(config.modelAccountRules),
     accountLabels: exportAccountLabels(config),
-    pinnedModels: [...new Set(config.visibleModels)],
-    hiddenModels: [...new Set(hiddenModels)],
+    pinnedModels: [...new Set(config.pinnedModels)],
+    hiddenModels: [...new Set(config.hiddenModels)],
     fallbackChains: cleanFallbackChains(config.fallbackChains),
     profiles: [],
-    toolPriorityPatterns: [],
-    toolExcludePatterns: [],
-    budgetGuardrails: {},
+    toolPriorityPatterns: [...new Set(config.toolPriorityPatterns)],
+    toolExcludePatterns: [...new Set(config.toolExcludePatterns)],
+    budgetGuardrails: { ...cleanBudgetGuardrails(config.budgetGuardrails) },
     showSidebarQuota: config.showSidebarQuota,
     defaultTransport: config.transport,
   }
@@ -211,22 +209,14 @@ export function parsePortableConfig(raw: unknown, config: ResolvedConfig): Porta
 
   if ('pinnedModels' in raw) {
     const pinned = cleanIdList(raw.pinnedModels, 'pinnedModels')
-    if (pinned.length > 0) {
-      patch.visibleModels = pinned
-      patch.showAllModels = false
-      add('visibleModels', config.visibleModels, pinned)
-      add('showAllModels', config.showAllModels, false)
-    }
+    patch.pinnedModels = pinned
+    add('pinnedModels', config.pinnedModels, pinned)
   }
 
   if ('hiddenModels' in raw) {
     const hidden = cleanIdList(raw.hiddenModels, 'hiddenModels')
-    if (hidden.length > 0) {
-      const visibility: Record<string, boolean> = { ...config.modelVisibility }
-      for (const id of hidden) visibility[id] = false
-      patch.modelVisibility = visibility
-      add('modelVisibility', config.modelVisibility, visibility)
-    }
+    patch.hiddenModels = hidden
+    add('hiddenModels', config.hiddenModels, hidden)
   }
 
   if ('fallbackChains' in raw) {
@@ -255,13 +245,14 @@ export function parsePortableConfig(raw: unknown, config: ResolvedConfig): Porta
   for (const field of ['toolPriorityPatterns', 'toolExcludePatterns'] as const) {
     if (!(field in raw)) continue
     const list = cleanStringList(raw[field], field)
-    if (list.length > 0) warnings.push(`${field} are not supported by this version; ignored`)
+    patch[field] = list
+    add(field, config[field], list)
   }
   if ('budgetGuardrails' in raw) {
     if (!isObject(raw.budgetGuardrails)) throw new PortableConfigError('budgetGuardrails must be an object')
-    if (Object.keys(raw.budgetGuardrails).length > 0) {
-      warnings.push('budgetGuardrails are not supported by this version; ignored')
-    }
+    const guardrails = cleanBudgetGuardrails(raw.budgetGuardrails)
+    patch.budgetGuardrails = guardrails
+    add('budgetGuardrails', config.budgetGuardrails, guardrails)
   }
   if ('accountLabels' in raw) {
     if (!Array.isArray(raw.accountLabels) || raw.accountLabels.some((item) => typeof item !== 'string')) {

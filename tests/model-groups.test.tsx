@@ -4,7 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import type { ModelRow } from '../src/client/api.ts'
-import { groupModels, reorderIds } from '../src/client/model-groups.ts'
+import { filterModels, groupModels, reorderIds } from '../src/client/model-groups.ts'
 import { ModelEntry } from '../src/client/settings-page.tsx'
 
 const row = (id: string, contextWindow: number, name = id): ModelRow => ({
@@ -74,4 +74,64 @@ test('model entry offers an inherit transport option', () => {
   assert.match(html, /inherit \(native\)/)
   assert.match(html, /value="native"/)
   assert.match(html, /value="openai-chat"/)
+})
+
+test('model filters select by capability, pinned and hidden (#198 AC-3)', () => {
+  const models: ModelRow[] = [
+    { ...row('gpt-oss:120b', 131072, 'GPT OSS'), input: ['text', 'image'], reasoning: ['low', 'high'], tools: true },
+    { ...row('qwen3-coder:30b', 32768, 'Qwen Coder'), input: ['text'], reasoning: [], tools: true },
+    { ...row('tiny:1b', 4096, 'Tiny'), input: ['text'], reasoning: [], tools: false },
+  ]
+  assert.deepEqual(
+    filterModels(models, { filter: 'vision' }).map((model) => model.id),
+    ['gpt-oss:120b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { filter: 'thinking' }).map((model) => model.id),
+    ['gpt-oss:120b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { filter: 'coding' }).map((model) => model.id),
+    ['qwen3-coder:30b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { filter: 'tools' }).map((model) => model.id),
+    ['gpt-oss:120b', 'qwen3-coder:30b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { filter: '128k' }).map((model) => model.id),
+    ['gpt-oss:120b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { filter: 'pinned', pinned: ['tiny:1b'] }).map((model) => model.id),
+    ['tiny:1b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { filter: 'hidden', hidden: ['qwen3-coder:30b'] }).map((model) => model.id),
+    ['qwen3-coder:30b'],
+  )
+  assert.deepEqual(
+    filterModels(models, { search: 'coder' }).map((model) => model.id),
+    ['qwen3-coder:30b'],
+  )
+})
+
+test('model entry renders pin and hide actions (#198 R-4)', () => {
+  const html = renderToStaticMarkup(
+    <ModelEntry
+      model={row('m', 131072)}
+      visible
+      transport=""
+      onVisible={() => {}}
+      onTransport={() => {}}
+      pinned={false}
+      hidden={false}
+      onPin={() => {}}
+      onHide={() => {}}
+      t={(key) => key}
+    />,
+  )
+  assert.match(html, /m pin/)
+  assert.match(html, /m hide/)
+  assert.match(html, /class="ocl-model-actions"/)
 })

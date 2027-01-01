@@ -1,4 +1,12 @@
-import type { FallbackChain, ManualModel, ModelOverride, ModelPriceOverride, TransportId } from './config.ts'
+import type {
+  AccountKind,
+  FallbackChain,
+  ManualModel,
+  ModelOverride,
+  ModelPriceOverride,
+  ResolvedBudgetGuardrails,
+  TransportId,
+} from './config.ts'
 import {
   booleanRecord,
   fallbackChainList,
@@ -6,9 +14,11 @@ import {
   modelOverrideRecord,
   numberRecord,
   priceRecord,
+  resolveBudgetGuardrails,
   ruleList,
   transportRecord,
 } from './config.ts'
+import { checkEndpoint } from './endpoints.ts'
 import { accountLabel } from './credentials.ts'
 
 const CREDENTIAL_REF_PATTERN = /^OLLAMA_[A-Z0-9_]+$/
@@ -24,18 +34,48 @@ export function isCredentialRef(value: unknown): value is string {
   return normalizeCredentialRef(value) !== undefined
 }
 
-export function cleanAccounts(value: unknown): Array<{ label: string; apiKeyEnv: string }> {
+export interface CleanAccount {
+  label: string
+  apiKeyEnv: string
+  kind?: AccountKind
+  apiBase?: string
+  fallbackOnly?: boolean
+}
+
+export function cleanAccounts(value: unknown): CleanAccount[] {
   if (!Array.isArray(value)) return []
-  const out: Array<{ label: string; apiKeyEnv: string }> = []
+  const out: CleanAccount[] = []
   for (const entry of value) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const record = entry as Record<string, unknown>
     const label = typeof record.label === 'string' ? record.label.trim() : ''
     const apiKeyEnv = typeof record.apiKeyEnv === 'string' ? record.apiKeyEnv.trim() : ''
-    if (label === '' && apiKeyEnv === '') continue
-    out.push({ label: accountLabel(label, out.length), apiKeyEnv })
+    const kind: AccountKind = record.kind === 'local' ? 'local' : 'cloud'
+    let apiBase: string | undefined
+    if (typeof record.apiBase === 'string' && record.apiBase.trim() !== '') {
+      const checked = checkEndpoint('apiBase', record.apiBase)
+      if (!checked.ok || checked.value === undefined) {
+        throw new Error(checked.error ?? 'invalid apiBase')
+      }
+      apiBase = checked.value
+    }
+    if (kind === 'local' && apiBase === undefined) {
+      throw new Error('local account requires apiBase')
+    }
+    if (label === '' && apiKeyEnv === '' && kind !== 'local') continue
+    out.push({
+      label: accountLabel(label, out.length),
+      apiKeyEnv,
+      ...(kind === 'local' || record.kind === 'cloud' ? { kind } : {}),
+      ...(apiBase === undefined ? {} : { apiBase }),
+      ...(record.fallbackOnly === true ? { fallbackOnly: true } : {}),
+    })
   }
   return out
+}
+
+export function cleanBudgetGuardrails(value: unknown): ResolvedBudgetGuardrails {
+  return resolveBudgetGuardrails(value)
 }
 
 export function cleanStringArray(value: unknown): string[] {

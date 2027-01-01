@@ -9,6 +9,8 @@ import {
 } from './config.ts'
 import { calibratedContextWindow, clearCatalogSnapshot, loadCatalogSnapshot, saveCatalogSnapshot } from './catalog-cache.ts'
 import { createAttemptBudget } from './attempt.ts'
+import { accountLabel } from './credentials.ts'
+import { clearLocalModels, discoverLocalModels, rememberLocalModels } from './discovery.ts'
 import { GENERATED_MODELS, type OllamaCloudModelMeta } from './models.generated.ts'
 import { formatPrice, priceFor } from './pricing.ts'
 import { normalizeThinking } from './reasoning.ts'
@@ -162,7 +164,7 @@ function adoptLive(models: readonly LiveModel[], tags: TagsPayload | undefined, 
   for (const key of liveMeta.keys()) {
     if (!key.startsWith(prefix)) continue
     const id = key.slice(prefix.length)
-    if (!keep.has(id)) liveMeta.delete(key)
+    if (!keep.has(id) && !id.startsWith('local/')) liveMeta.delete(key)
   }
   return ids
 }
@@ -198,6 +200,7 @@ export async function refreshCatalog(
   config: ResolvedConfig,
   fetchImpl: typeof fetch = fetch,
   force = false,
+  resolveLocalKey?: LocalKeyResolver,
 ): Promise<readonly string[]> {
   const key = config.apiBase
   if (!diskLoaded.has(key)) {
@@ -212,11 +215,11 @@ export async function refreshCatalog(
   if (!force && cached !== undefined) {
     const ttl = catalogTtlMs(config)
     if (ttl > 0 && (cached.at === 0 || Date.now() - cached.at >= ttl)) {
-      void refreshShared(config, fetchImpl, key, true)
+      void refreshShared(config, fetchImpl, key, true, resolveLocalKey)
     }
     return cached.ids
   }
-  return refreshShared(config, fetchImpl, key, cached !== undefined)
+  return refreshShared(config, fetchImpl, key, cached !== undefined, resolveLocalKey)
 }
 
 function catalogTtlMs(config: ResolvedConfig): number {
@@ -224,16 +227,24 @@ function catalogTtlMs(config: ResolvedConfig): number {
   return Math.max(1, Math.floor(config.refreshMinutes)) * 60_000
 }
 
+export interface LocalKeyAccount {
+  readonly label: string
+  readonly apiBase: string
+}
+
+export type LocalKeyResolver = (account: LocalKeyAccount) => Promise<string | undefined>
+
 function refreshShared(
   config: ResolvedConfig,
   fetchImpl: typeof fetch,
   key: string,
   keepOnFailure: boolean,
+  resolveLocalKey?: LocalKeyResolver,
 ): Promise<readonly string[]> {
   const existing = inflight.get(key)
   if (existing !== undefined) return existing
   const epoch = generation
-  const task = refreshNow(config, fetchImpl, key, keepOnFailure, epoch)
+  const task = refreshNow(config, fetchImpl, key, keepOnFailure, epoch, resolveLocalKey)
     .catch((error: unknown) => {
       bestEffortFailed('catalog:fetchModels', error)
       return cache.get(key)?.ids ?? Object.keys(GENERATED_MODELS)
@@ -245,13 +256,76 @@ function refreshShared(
   return task
 }
 
+function localBases(config: ResolvedConfig): Array<{ base: string; key: string; label: string }> {
+  const seen = new Set<string>()
+  const out: Array<{ base: string; key: string; label: string }> = []
+  for (const [index, account] of config.accounts.entries()) {
+    if (account.kind !== 'local' || typeof account.apiBase !== 'string' || account.apiBase.trim() === '') continue
+    const base = account.apiBase.trim()
+    if (seen.has(base)) continue
+    seen.add(base)
+    out.push({
+      base,
+      key: typeof account.apiKey === 'string' ? account.apiKey : '',
+      label: accountLabel(account.label, index),
+    })
+  }
+  return out
+}
+
+function applyLocalModels(
+  results: readonly PromiseSettledResult<{ base: string; models: string[] }>[],
+  config: ResolvedConfig,
+): string[] {
+  const ids: string[] = []
+  for (const result of results) {
+    if (result.status !== 'fulfilled') continue
+    const { base, models } = result.value
+    rememberLocalModels(base, models)
+    for (const raw of models) {
+      const id = `local/${raw}`
+      liveMeta.set(liveKey(config.apiBase, id), {
+        ...FALLBACK_META,
+        id,
+        name: raw,
+        contextWindow: DEFAULT_CONTEXT_WINDOW,
+        maxTokens: DEFAULT_MAX_TOKENS,
+        input: ['text'],
+        reasoning: [],
+        reasoningToggle: false,
+        tools: true,
+        free: true,
+        available: true,
+        cost: { input: 0, output: 0, cacheRead: 0 },
+      })
+      ids.push(id)
+    }
+  }
+  return [...new Set(ids)]
+}
+
 async function refreshNow(
   config: ResolvedConfig,
   fetchImpl: typeof fetch,
   key: string,
   keepOnFailure: boolean,
   epoch: number,
+  resolveLocalKey?: LocalKeyResolver,
 ): Promise<readonly string[]> {
+  const localPromise = Promise.allSettled(
+    localBases(config).map(async ({ base, key: localKey, label }) => {
+      let resolvedKey: string | undefined
+      if (resolveLocalKey !== undefined) {
+        try {
+          resolvedKey = await resolveLocalKey({ label, apiBase: base })
+        } catch (error) {
+          bestEffortFailed('catalog:resolveLocalKey', error)
+        }
+      }
+      const result = await discoverLocalModels(base, resolvedKey ?? localKey, fetchImpl)
+      return { base: result.base, models: [...result.models] }
+    }),
+  )
   const budget = createAttemptBudget(CATALOG_TIMEOUT_MS)
   let modelsResult: PromiseSettledResult<unknown>
   let tagsResult: PromiseSettledResult<unknown>
@@ -263,14 +337,23 @@ async function refreshNow(
   } finally {
     budget.dispose()
   }
+  const localResults = await localPromise
   if (epoch !== generation) return Object.keys(GENERATED_MODELS)
+  const localIds = applyLocalModels(localResults, config)
+  const localKeep = new Set(localIds)
+  for (const liveKey of liveMeta.keys()) {
+    if (!liveKey.startsWith(`${key}|local/`)) continue
+    const id = liveKey.slice(key.length + 1)
+    if (!localKeep.has(id)) liveMeta.delete(liveKey)
+  }
   if (modelsResult.status === 'fulfilled') {
     const payload = modelsResult.value as ModelsPayload
     const tags = tagsResult.status === 'fulfilled' ? tagsResult.value as TagsPayload : undefined
     const live = Array.isArray(payload.models) ? payload.models : []
     if (live.length > 0) {
-      const ids = adoptLive(live, tags, key)
-      if (ids.length > 0) {
+      const cloudIds = adoptLive(live, tags, key)
+      if (cloudIds.length > 0) {
+        const ids = [...cloudIds, ...localIds]
         if (epoch !== generation) return ids
         cache.set(key, { at: Date.now(), ids })
         await persist(key, ids)
@@ -287,9 +370,9 @@ async function refreshNow(
     const discovered = fromData.length > 0 ? fromData : fromTags
     if (discovered.length > 0) {
       for (const liveKey of liveMeta.keys()) {
-        if (liveKey.startsWith(`${key}|`)) liveMeta.delete(liveKey)
+        if (liveKey.startsWith(`${key}|`) && !liveKey.startsWith(`${key}|local/`)) liveMeta.delete(liveKey)
       }
-      const ids = discovered
+      const ids = [...discovered, ...localIds]
       if (epoch !== generation) return ids
       cache.set(key, { at: Date.now(), ids })
       await persist(key, ids)
@@ -298,9 +381,12 @@ async function refreshNow(
   }
   if (keepOnFailure) {
     const stale = cache.get(key)
-    if (stale !== undefined) return stale.ids
+    if (stale !== undefined) {
+      const ids = [...stale.ids.filter((id) => !id.startsWith('local/')), ...localIds]
+      return ids
+    }
   }
-  const fallback = Object.keys(GENERATED_MODELS)
+  const fallback = [...Object.keys(GENERATED_MODELS), ...localIds]
   // A failed refresh must not look fresh: the zero timestamp keeps the entry
   // stale so the scheduler retries instead of waiting a whole TTL.
   if (epoch === generation) cache.set(key, { at: 0, ids: fallback })
@@ -313,6 +399,7 @@ export function clearCatalogCache(): void {
   inflight.clear()
   liveMeta.clear()
   diskLoaded.clear()
+  clearLocalModels()
   clearCatalogSnapshot()
 }
 
@@ -366,6 +453,7 @@ export function effectiveMaxTokens(meta: OllamaCloudModelMeta, config: ResolvedC
 }
 
 export function modelVisible(id: string, config: ResolvedConfig): boolean {
+  if (config.hiddenModels.includes(id)) return false
   const override = config.modelVisibility[id]
   if (override !== undefined) return override
   if (config.showAllModels) return true
@@ -388,9 +476,17 @@ export function sortForPicker(
     ...config.modelOrder.map((id, index) => [id, index] as const),
     ...config.visibleModels.map((id, index) => [id, config.modelOrder.length + index] as const),
   ])
+  const pinned = new Map(config.pinnedModels.map((id, index) => [id, index] as const))
   return ids
     .filter((id) => unfiltered || (modelVisible(id, config) && modelAvailable(id, config)))
     .sort((left, right) => {
+      const leftPinned = pinned.get(left)
+      const rightPinned = pinned.get(right)
+      if (leftPinned !== undefined || rightPinned !== undefined) {
+        if (leftPinned === undefined) return 1
+        if (rightPinned === undefined) return -1
+        if (leftPinned !== rightPinned) return leftPinned - rightPinned
+      }
       const leftOrder = order.get(left)
       const rightOrder = order.get(right)
       if (leftOrder !== undefined || rightOrder !== undefined) {
